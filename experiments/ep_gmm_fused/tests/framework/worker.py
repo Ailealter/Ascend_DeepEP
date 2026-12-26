@@ -23,12 +23,14 @@ from ..reference.routing import route_statistics
 from ..reference.streaming import ReferenceStore, check_streaming
 
 
-def environment(torch, torch_npu, package):
+def environment(torch, torch_npu, package, *, native_sha256=None):
     import numpy as np
     import deep_ep
 
     package_dir = Path(package.__file__).resolve().parent
-    native = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in package_dir.glob("_C*.so")}
+    native = native_sha256 if native_sha256 is not None else {
+        p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in package_dir.glob("_C*.so")
+    }
     stack = {}
     ascend = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/latest"))
     for label, paths in {
@@ -97,11 +99,20 @@ def prepare(case, rank, package, torch, device, *, cache_dir=None, output_pool=N
 
     if case.operator == "gmm_alltoallv":
         options = {"out": output("out", case.m, case.n)} if case.preallocate else {}
+        if case.ep_size > 8:
+            options["_route_max_rows"] = int(table.max())
 
         def call():
             return package.gmm_alltoallv(x, w, local, glob, **common, **options)
     else:
         options = {"output_all_to_allv": case.export}
+        if case.operator == "alltoallv_gmm" and case.ep_size > 8 and not case.export and not case.expected_error:
+            # Once per prepare(), outside the candidate and repetition loops.
+            # A route label or equal output totals cannot prove direct offsets.
+            import numpy as np
+            base, residue = divmod(case.m, case.ep_size * e)
+            expected = base + (np.arange(case.ep_size * e) < residue)
+            options["_forward_route"] = (int(table.max()), bool(np.all(table == expected)))
         if case.explicit_received:
             options["received_rows"] = received
         if case.preallocate:
@@ -134,6 +145,7 @@ def prepare(case, rank, package, torch, device, *, cache_dir=None, output_pool=N
             w2.copy_(torch.from_numpy(second).to(device=device, dtype=w2.dtype))
 
     call.refresh = refresh
+    call.set_tiling = lambda profile: common.update(tiling=profile)
     call.reference_store = store
     call.close = lambda: store.__exit__(None, None, None) if store else None
     return call, table
@@ -226,7 +238,8 @@ def run(args):
     ep_group = None
     groups = domain_groups(size, case.ep_size, (case.scenario or {}).get("layout", "contiguous"))
     for domain, members in enumerate(groups):
-        group = dist.new_group(members, backend="hccl")
+        full_high_ep = size in (64, 128) and members == list(range(size))
+        group = dist.group.WORLD if full_high_ep else dist.new_group(members, backend="hccl")
         if rank in members:
             ep_group = group
             domain_id = domain

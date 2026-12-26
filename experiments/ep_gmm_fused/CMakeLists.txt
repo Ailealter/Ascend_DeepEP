@@ -76,6 +76,7 @@ set(COMPILE_OPTIONS
     -DTORCH_MODE
 )
 
+list(APPEND COMPILE_OPTIONS -DDEEPEP_AB_VARIANT=2)
 set(OBJECTS_LIST "" CACHE INTERNAL "CatCCOS UDMA operator objects" FORCE)
 add_subdirectory(csrc)
 

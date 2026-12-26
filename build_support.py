@@ -416,11 +416,13 @@ def build_configuration(environment=None):
     }
     if result["ep_gmm_fused"]["enabled"]:
         import torch
-        import torch_npu
+        # Offline CANN build: discover headers and distribution metadata only.
+        from importlib.metadata import version
+        from importlib.util import find_spec
 
         result["ep_gmm_fused"].update(
             torch=torch.__version__,
-            torch_npu=torch_npu.__version__,
+            torch_npu=version("torch_npu"),
             torch_cxx11_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI),
             shmem_revision=result["shmem"]["revision"],
         )
@@ -429,7 +431,7 @@ def build_configuration(environment=None):
             "CATCCOS_SOURCE_PATH": str(Path(env.get("CATCCOS_SOURCE_PATH", ROOT / "third-party/catccos")).resolve()),
             "SHMEM_SOURCE_PATH": str(source.resolve()),
             "Torch_DIR": str(Path(torch.__file__).parent / "share/cmake/Torch"),
-            "TORCH_NPU_PATH": str(Path(torch_npu.__file__).parent),
+            "TORCH_NPU_PATH": str(Path(find_spec("torch_npu").origin).parent),
         }
     return result
 

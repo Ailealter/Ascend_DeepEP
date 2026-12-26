@@ -15,7 +15,8 @@ from ._tiling import TILING_FIELDS, validate_tiling
 RouteInput = Union[torch.Tensor, Sequence[int]]
 
 
-def _tiling_arguments(operator, tiling, x, weight, ep_size, output_all_to_allv=False):
+def _tiling_arguments(operator, tiling, x, weight, ep_size, workspace_bytes, output_all_to_allv=False,
+                      *, ranks_per_node=None, pipeline_chunks=-1):
     if tiling is None:
         return {}
     profile = validate_tiling(
@@ -26,6 +27,9 @@ def _tiling_arguments(operator, tiling, x, weight, ep_size, output_all_to_allv=F
         n=weight.shape[2],
         k=x.shape[1],
         world_size=ep_size,
+        workspace_bytes=workspace_bytes,
+        ranks_per_node=ranks_per_node,
+        pipeline_chunks=pipeline_chunks,
     )
     return {"tiling": [profile[name] for name in TILING_FIELDS[operator]]}
 
@@ -191,6 +195,7 @@ def alltoallv_gmm(
     out: Optional[torch.Tensor] = None,
     output_all_to_allv: bool = False,
     all_to_allv_out: Optional[torch.Tensor] = None,
+    _forward_route=None,
     tiling: Optional[Mapping[str, int]] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Dispatch tokens with UDMA and apply the destination rank's grouped matmuls.
@@ -231,8 +236,18 @@ def alltoallv_gmm(
         x,
         weight,
         ep_size,
+        config.workspace_data_bytes,
         output_all_to_allv,
+        ranks_per_node=config.ranks_per_node,
+        pipeline_chunks=config.pipeline_chunks,
     )
+    if _forward_route is not None and ep_size > 8 and not output_all_to_allv:
+        # Internal benchmark input. Omit when a shared global count bound
+        # is unknown. The ordinary public path remains available without it.
+        peak, closed = _forward_route
+        if not 0 <= peak <= 0xffffffff or not isinstance(closed, bool):
+            raise ValueError("invalid forward route summary")
+        tiling_arguments.setdefault("tiling", [-3]).extend((int(peak), int(closed)))
     local_tokens_per_expert, local_host_values = _normalize_route(
         local_tokens_per_expert,
         "local_tokens_per_expert",
@@ -275,7 +290,7 @@ def alltoallv_gmm(
         raise ValueError("all_to_allv_out must have shape [sum(global_tokens_per_local_expert), x.shape[1]]")
     route_metadata = (
         _build_route_metadata(global_host_values, ep_size, expert_num, x.device)
-        if global_host_values is not None
+        if global_host_values is not None and ep_size <= _MOE_ROUTE_MAX_RANKS
         else None
     )
     if out is None:
@@ -297,6 +312,7 @@ def gmm_alltoallv(
     expert_num: int,
     out: Optional[torch.Tensor] = None,
     tiling: Optional[Mapping[str, int]] = None,
+    _route_max_rows: Optional[int] = None,
 ) -> torch.Tensor:
     """Apply local grouped matmuls and return tokens with UDMA AllToAllV.
 
@@ -329,6 +345,9 @@ def gmm_alltoallv(
         x,
         weight,
         ep_size,
+        config.workspace_data_bytes,
+        ranks_per_node=config.ranks_per_node,
+        pipeline_chunks=config.pipeline_chunks,
     )
     local_tokens_per_expert, local_host_values = _normalize_route(
         local_tokens_per_expert,
@@ -342,6 +361,13 @@ def gmm_alltoallv(
         x,
         expert_num,
     )
+    # The optional routing hint, like the tiling, must be identical across ranks.
+    # The caller does not have to supply a global matrix; legacy calls have no hint.
+    if _route_max_rows is not None and ep_size > 8:
+        if not isinstance(_route_max_rows, Integral) or not 0 <= _route_max_rows <= 0xffffffff:
+            raise ValueError("route_max_rows must fit uint32")
+        # [-3, peak] requests the same native default as an empty profile.
+        tiling_arguments.setdefault("tiling", [-3]).append(int(_route_max_rows))
     if global_host_values is not None and sum(global_host_values) != x.shape[0]:
         raise ValueError("sum(global_tokens_per_local_expert) must equal x.shape[0]")
     if local_host_values is not None:

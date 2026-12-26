@@ -87,8 +87,8 @@ def test_forward_fixed_profiles(tiling, world, experts, k, n, export, values):
     [
         (8, 256, 1024, 2048, (128, 256, 256, 10, 4, 0, 2, 1)),
         (8, 256, 512, 2048, (128, 256, 256, 16, 16, 0, 2, 1)),
-        (4, 28, 3072, 3584, (256, 256, 256, 8, 8, 2048, 3, 8)),
-        (4, 28, 6144, 3584, (256, 256, 256, 8, 8, 2048, 2, 8)),
+        (4, 28, 3072, 3584, (256, 256, 256, 1, 1, 256, 3, 8)),
+        (4, 28, 6144, 3584, (256, 256, 256, 1, 16, 256, 3, 8)),
     ],
 )
 def test_inverse_fixed_profiles_and_legacy_overrides(tiling, world, experts, k, n, values):
@@ -98,6 +98,10 @@ def test_inverse_fixed_profiles_and_legacy_overrides(tiling, world, experts, k, 
         case = dict(operator=tiling.GROUPED_MATMUL, shape=dict(m=m, k=k, n=n), world_size=world, expert_num=experts)
         assert tiling.default_tiling(case) == expected
     legacy = {name: expected[name] for name in tiling.TILING_FIELDS[tiling.GROUPED_MATMUL][:5]}
+    if world == 4:
+        # Five-field profiles derive stage rows from this interval; the eight-field
+        # fallback specifies its rows directly and can use a smaller interval.
+        legacy["comm_interval"] = 8
     for profile in (expected, legacy):
         normalized = tiling.validate_tiling(tiling.GROUPED_MATMUL, profile, n=n, world_size=world, aic_cores=32)
         assert normalized == (
@@ -149,6 +153,42 @@ def test_search_deduplicates_derived_and_explicit_staging(tiling):
     assert candidates == [tiling.default_tiling(case)]
 
 
+@pytest.mark.parametrize("op", ["all_to_allv_grouped_mat_mul", "grouped_mat_mul_all_to_allv"])
+@pytest.mark.parametrize("width,experts", [(3072, 7), (3072, 14), (6144, 7), (6144, 14)])
+def test_high_ep_physical_core_count(tiling, op, width, experts):
+    forward = op == tiling.ALL_TO_ALLV
+    shape = dict(m=65536, n=width if forward else 3584, k=3584 if forward else width)
+    for world in (32, 64, 128):
+        case = dict(operator=op, shape=shape, world_size=world, expert_num=world * experts,
+                    workspace_bytes=tiling.WORKSPACE_BYTES if world == 32 else tiling.LARGE_EP_WORKSPACE_BYTES)
+        for cores in (1, 24, 28, 32, 36, 48):
+            profiles = tiling.candidates_for_case(case, max_candidates=4, aic_cores=cores)
+            assert profiles[0] == tiling.default_tiling(case, aic_cores=cores)
+            for profile in profiles:
+                tiling.validate_tiling(op, profile, **shape, world_size=world, aic_cores=cores,
+                                       workspace_bytes=case["workspace_bytes"])
+    if not forward:
+        # Derived staging fits fourteen N tiles per peer at 28 cores; 24 cores cover only twelve.
+        for world in (32, 64):
+            profile = dict(zip(tiling.TILING_FIELDS[op], (256, 256, 256, world // 2, 4, 0, 2, 1)))
+            tiling.validate_tiling(op, profile, **shape, world_size=world, aic_cores=28)
+            with pytest.raises(ValueError, match="one full N row"):
+                tiling.validate_tiling(op, profile, **shape, world_size=world, aic_cores=24)
+
+
+def test_low_core_small_ep_defaults(tiling):
+    forward = dict(operator=tiling.ALL_TO_ALLV, shape=dict(m=131072, k=2048, n=1024), world_size=8,
+                   expert_num=256, output_all_to_allv=True)
+    profile = tiling.default_tiling(forward, aic_cores=3)
+    assert (profile["export_core_count"], profile["self_copy_cores"]) == (3, 1)
+    tiling.validate_tiling(tiling.ALL_TO_ALLV, profile, **forward["shape"], world_size=8,
+                           output_all_to_allv=True, aic_cores=3)
+    reverse = dict(operator=tiling.GROUPED_MATMUL, shape=dict(m=65536, k=3072, n=3584), world_size=8, expert_num=56)
+    profile = tiling.default_tiling(reverse, aic_cores=3)
+    assert profile["stage_rows"] == profile["m0"]
+    assert tiling.candidates_for_case(reverse, aic_cores=3)[0] == profile
+
+
 def test_native_tiling_validation(tmp_path):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
@@ -183,6 +223,26 @@ int main() {
     assert(ParseGroupedMatMul(physical, 7, inverse) != nullptr);
     physical[6] = 4;
     assert(ParseGroupedMatMul(physical, 8, inverse) != nullptr);
+    AllToAllV largeForward{256, 256, 256, 64, 256, 2, 4, 1, 0, 1};
+    GroupedMatMul largeReverse{256, 256, 256, 1, 4, 256, 2, 1};
+    assert(ValidateAllToAllV(largeForward, 65536, 3584, 128, 32, kCompiledUbBytes) != nullptr);
+    assert(ValidateAllToAllV(largeForward, 65536, 3584, 128, 32, kCompiledUbBytes, kLargeEpDataBytes) == nullptr);
+    assert(ValidateGroupedMatMul(largeReverse, 3584, 128, 32, kCompiledUbBytes) != nullptr);
+    assert(ValidateGroupedMatMul(largeReverse, 3584, 128, 32, kCompiledUbBytes, kLargeEpDataBytes) == nullptr);
+    for (auto cores : {1U, 3U, 24U, 28U, 32U, 36U, 48U}) {
+        for (auto world : {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U}) {
+            assert(ValidateAllToAllV(largeForward, 65536, 3584, world, cores, kCompiledUbBytes,
+                                     kLargeEpDataBytes) == nullptr);
+            assert(ValidateGroupedMatMul(largeReverse, 3584, world, cores, kCompiledUbBytes,
+                                        kLargeEpDataBytes) == nullptr);
+        }
+    }
+    GroupedMatMul derived{256, 256, 256, 32, 4, 0, 2, 1};
+    assert(ValidateGroupedMatMul(derived, 3584, 64, 24, kCompiledUbBytes) != nullptr);
+    uint64_t rows = 0;
+    assert(ResolveGroupedStageRows(derived, 3584, 64, 0, rows) != nullptr);
+    assert(ResolveGroupedStageRows(derived, 3584, 64, 28, rows) == nullptr && rows == 256);
+    assert(ResolveGroupedStageRows(derived, 3584, 64, 56, rows) == nullptr && rows == 512);
 }
 """,
         encoding="utf-8",
@@ -283,3 +343,19 @@ def test_version_uses_distribution_metadata(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module.__version__ == "0.1.0.dev99"
+
+
+def test_reverse_pipeline_lanes(tmp_path):
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler is None:
+        pytest.skip("C++17 compiler required for reverse pipeline scheduling")
+    (tmp_path / "catlass").mkdir()
+    (tmp_path / "catlass/catlass.hpp").write_text("#define CATLASS_HOST_DEVICE\n", encoding="utf-8")
+    binary = tmp_path / ("lanes.exe" if sys.platform == "win32" else "lanes")
+    include = COMPONENT / "csrc/grouped_mat_mul_all_to_allv_udma/ascend950"
+    subprocess.run(
+        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{tmp_path}", f"-I{include}",
+         str(COMPONENT / "tests/reverse_pipeline_lanes.cpp"), "-o", str(binary)],
+        check=True, capture_output=True, timeout=60,
+    )
+    subprocess.run([str(binary)], check=True, timeout=10)
