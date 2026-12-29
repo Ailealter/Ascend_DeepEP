@@ -432,10 +432,19 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
         if (UseHierarchicalRoce(tilingData)) {
             auto* count = reinterpret_cast<__gm__ MegaMoeSequence*>(params_.peermemInfo.rankSyncInWorldPtr +
                                                                      RANK_SYNC_COUNTER_OFFSET_BYTES +
+                                                                     RANK_SYNC_SEQUENCE_OFFSET_BYTES +
                                                                      aivCoreIdx_ * RANK_SYNC_COUNTER_SLOT_BYTES);
-            // Store a raw 64-bit launch counter in the first word of the slot.
-            // Other sync phases still use their legacy int32 words in this line.
-            const MegaMoeSequence previous = ReadGmByPassDCache(count);
+            // The slot's first word is still used by legacy input/output phase
+            // handshakes. The sequence lives in its dedicated 64-bit word.
+            const MegaMoeSequence rawPrevious = ReadGmByPassDCache(count);
+#ifdef DEEPEP_EP32_SEQUENCE_TEST_SEED  // TEMPORARY: remove before merge
+            // A fresh rank-sync arena reads zero. Seed each participating AIV
+            // once so a few launches exercise the old 32-bit exhaustion area.
+            const MegaMoeSequence previous =
+                rawPrevious == 0U ? Legacy32BoundarySequenceSeed(tilingData->arena.domainBits) : rawPrevious;
+#else
+            const MegaMoeSequence previous = rawPrevious;
+#endif
             tilingData->hierarchicalSequence =
                 NextDomainSequence64(previous, tilingData->arena.domain, tilingData->arena.domainBits);
             if (tilingData->hierarchicalSequence == 0U) trap();

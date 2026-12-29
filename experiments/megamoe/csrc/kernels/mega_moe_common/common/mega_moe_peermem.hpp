@@ -182,6 +182,16 @@ HOST_DEVICE MegaMoeSequence NextDomainSequence64(MegaMoeSequence previous, uint3
     return ((previous + 1U) << bits) | static_cast<MegaMoeSequence>(domain);
 }
 
+// Test-only seed that places the raw counter just beyond the old int32 guard
+// while leaving ample room in the 64-bit sequence space. This compresses the
+// long-run regression into a few launches and is never used in normal builds.
+HOST_DEVICE MegaMoeSequence Legacy32BoundarySequenceSeed(uint32_t bits)
+{
+    if (bits >= 31U) return 0U;
+    const MegaMoeSequence oldLimit = (MegaMoeSequence{0x7fffffffU} >> bits) - 2U;
+    return (MegaMoeSequence{1} << 32U) + oldLimit + 1U;
+}
+
 HOST_DEVICE uint32_t RouteGatherSlot(uint32_t rank)
 {
     return rank / 16U * 16U + rank % 4U * 4U + rank % 16U / 4U;

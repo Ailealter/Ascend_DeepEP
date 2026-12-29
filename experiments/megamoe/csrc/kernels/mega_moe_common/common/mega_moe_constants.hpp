@@ -42,6 +42,12 @@ constexpr uint64_t IDX_GMM2_OFFSET = 13UL;
 constexpr int32_t INT_CACHELINE = 16;
 constexpr uint32_t RANK_SYNC_COUNTER_OFFSET_BYTES = 48U * 1024U;
 constexpr uint32_t RANK_SYNC_COUNTER_SLOT_BYTES = 64U;
+// The first word of each slot remains the legacy 32-bit phase counter. Keep
+// the persistent invocation sequence in a separate aligned word so the input
+// and output handshakes cannot truncate its high half.
+constexpr uint32_t RANK_SYNC_SEQUENCE_OFFSET_BYTES = 8U;
+static_assert(RANK_SYNC_SEQUENCE_OFFSET_BYTES + sizeof(uint64_t) <= RANK_SYNC_COUNTER_SLOT_BYTES,
+              "rank-sync sequence must fit inside one counter slot");
 #ifdef DEEPEP_MEGAMOE_ROCE
 constexpr uint32_t ROUTED_UB_BASE = 208U * 1024U;
 constexpr uint32_t ROUTED_UB_MAX_ROWS = 64U;
