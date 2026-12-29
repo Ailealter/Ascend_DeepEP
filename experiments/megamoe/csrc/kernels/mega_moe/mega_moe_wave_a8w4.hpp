@@ -205,7 +205,8 @@ private:
     // E0 uses pushed rows or a direct, per-row acquisition. No dependency on the gateway broadcast.
     __aicore__ inline void StartE0(uint32_t& pending)
     {
-        WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS), params_.tilingData->hierarchicalSequence);
+        WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS),
+                              static_cast<uint32_t>(params_.tilingData->hierarchicalSequence));
         if (countWorkspace_.blockIdx != 20U) {
             SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
             ReloadDispatchCumsumRange(commonConfig_, tokenDispatchScratch_, 0U, 4U);
@@ -712,10 +713,12 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 #ifdef DEEPEP_EP32_DIRECT96
         // The shared epoch was acquired before reading the work summary, even for an empty opening.
         if (!countWorkspace_.shared)
-            WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS), params_.tilingData->hierarchicalSequence);
+            WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS),
+                                  static_cast<uint32_t>(params_.tilingData->hierarchicalSequence));
         SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
 #else
-        WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS), params_.tilingData->hierarchicalSequence);
+        WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS),
+                              static_cast<uint32_t>(params_.tilingData->hierarchicalSequence));
 #endif
         ReloadDispatchCumsumRange(commonConfig_, tokenDispatchScratch_, 0U, 4U);
     }

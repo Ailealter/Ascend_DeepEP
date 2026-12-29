@@ -107,7 +107,11 @@ Token Combine 按实际单卡 B 选择：B≤256 使用六槽，B>256 使用两�
 输出握手再推进一次；大 BS 使用输入/输出跨卡握手。共享 GMM1 后无需全核屏障。
 共享 SwiGLU 在 AIV1 上优先于 Combine，共享 GMM2 按本核路由完成及共享激活就绪推进。
 S=0 的 W4A8 小 BS 也使用上述量化完成/count 就绪协议；W8A8 使用输入/输出跨卡握手。
-基础 MTE tiling 为 224 字节，EP32 专用 tiling 为 368 字节。
+基础 MTE tiling 为 224 字节，EP32 专用 tiling 为 376 字节。
+EP32 的跨 rank invocation sequence 使用对齐的 64 位字段，设备侧从 rank-sync 槽自动递增，正常长跑无需在调用侧
+周期性重置。512B rail/native packet 内的局部尾标仍保持 32 位布局，避免改变既有 packet 数据偏移。
+批量回放可使用 `python/deep_ep_experimental/megamoe/configs/ep32_decode.json`，其中 decode BS 覆盖 1..256 的代表点，
+`prefill_bs_values` 单独记录 prefill 配置，不会把大 prefill BS 混入 EP32 decode buffer。
 CATLASS GMM 的布局和同步机制见 [GMM 说明](csrc/kernels/mega_moe/catlass_gmm/README.md)。
 
 所有 rank 按相同顺序、相同 B 调用算子，在计时前预热相应配置。共享计算五类 timer 保留，

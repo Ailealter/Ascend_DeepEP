@@ -29,8 +29,8 @@ namespace MegaMoeEntry {
 // kernel parameter and in the same order, so the bind record and the ordinary
 // launch share one ABI.
 #ifdef DEEPEP_MEGAMOE_ROCE
-static_assert(sizeof(MegaMoeTilingData) == 368U);
-static_assert(offsetof(MegaMoeTilingData, weightLayout) == 53U && offsetof(MegaMoeTilingData, arena) == 232U);
+static_assert(sizeof(MegaMoeTilingData) == 376U);
+static_assert(offsetof(MegaMoeTilingData, weightLayout) == 53U && offsetof(MegaMoeTilingData, arena) == 240U);
 #else
 static_assert(sizeof(MegaMoeTilingData) == 224U);
 #endif

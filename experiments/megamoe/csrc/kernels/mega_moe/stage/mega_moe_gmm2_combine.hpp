@@ -470,7 +470,7 @@ __aicore__ inline void SendWaveCombineToken(const MoeStageCommonConfig& common,
                 source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(gmm2OutGm.GetPhyAddr(0U)) +
                                        static_cast<uint64_t>(tokenLocal) * (bufferConfig.rowBytes / sizeof(uint32_t)));
                 auto packed = rowUb.template ReinterpretCast<uint32_t>();
-                PackGatewayCombineRow(packed, source, bufferConfig.rowBytes, params.tilingData->hierarchicalSequence,
+                PackGatewayCombineRow(packed, source, bufferConfig.rowBytes, static_cast<uint32_t>(params.tilingData->hierarchicalSequence),
                                       eventId);
                 const uint64_t gatewayOffset =
                     params.peermemInfo.gatewayCombinePtr - params.peermemInfo.rankSyncInWorldPtr;

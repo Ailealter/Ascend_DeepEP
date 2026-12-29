@@ -161,14 +161,14 @@ protected:
             if (observed == Direct96::queues) break;
             if (!finish) return false;
             RoceCheckWait(wait, rankId_, nullptr, RoceWaitKind::LocalReaders, Direct96::queues, observed,
-                          nullptr, 0U, params_.tilingData->hierarchicalSequence);
+                          nullptr, 0U, static_cast<uint32_t>(params_.tilingData->hierarchicalSequence));
         }
         const auto& mem = params_.peermemInfo;
         const uint64_t offset = mem.closurePtr - mem.rankSyncInWorldPtr +
                                 (64U + rankId_ % 16U) * HIERARCHICAL_FLAG_BYTES;
         DataSyncBarrier<MemDsbT::DDR>();
-        WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(g_winRankAddr_[rankId_ / 16U * 16U + blockIdx_] + offset),
-                            static_cast<int32_t>(params_.tilingData->hierarchicalSequence));
+        WriteGmByPassDCache(reinterpret_cast<__gm__ MegaMoeSequence*>(g_winRankAddr_[rankId_ / 16U * 16U + blockIdx_] + offset),
+                            params_.tilingData->hierarchicalSequence);
         readerSent_ = true;
         return true;
     }
@@ -202,9 +202,9 @@ protected:
         if (confirmedPayloadLanes_ != 0xffffU) {
             // Either G26/G27 helper checks ALL lane tails before broadcasting to its eight
             // ranks. Our own gateway slot proves destination arrival, never SQ source reuse.
-            auto* ready = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.gatewayPayloadReadyPtr +
+            auto* ready = reinterpret_cast<__gm__ MegaMoeSequence*>(params_.peermemInfo.gatewayPayloadReadyPtr +
                                                           (rankId_ % 16U) * HIERARCHICAL_FLAG_BYTES);
-            confirmedPayloadLanes_ = static_cast<uint32_t>(ReadGmByPassDCache(ready)) == params_.tilingData->hierarchicalSequence ?
+            confirmedPayloadLanes_ = ReadGmByPassDCache(ready) == params_.tilingData->hierarchicalSequence ?
                 0xffffU : ProbePayloadLanes(commonConfig_, params_, confirmedPayloadLanes_);
         }
         if (!ProgressHostClosure(params_, rankId_, false, hostClosure_)) return false;
@@ -212,7 +212,7 @@ protected:
 #if defined(DEEPEP_EP32_DIRECT96)
         // Reader closure includes the paired count prefix, hence the peer's next invocation.
         // It could only have started after consuming our previous ACK. QP1 alone posts it.
-        auto* source = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.combinePartialSendPtr -
+        auto* source = reinterpret_cast<__gm__ MegaMoeSequence*>(params_.peermemInfo.combinePartialSendPtr -
                                                         HIERARCHICAL_FLAG_BYTES);
         // The independent ACK does not restart this invocation's idle CQ polling.
 #else
@@ -220,7 +220,7 @@ protected:
         // partial source) follows paired metadata proving consumption of the old ACK and outputs.
         auto* source = HierarchicalPayloadCommit(params_, 0U);
 #endif
-        WriteGmByPassDCache(source, static_cast<int32_t>(params_.tilingData->hierarchicalSequence));
+        WriteGmByPassDCache(source, params_.tilingData->hierarchicalSequence);
         DataSyncBarrier<MemDsbT::DDR>();
         RocePublishCommit(params_.peermemInfo.combineReduceCommitPtr, reinterpret_cast<GM_ADDR>(source),
                           HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), 1U);
@@ -430,13 +430,16 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
 #ifdef DEEPEP_MEGAMOE_ROCE
     if constexpr (g_coreType == AIV) {
         if (UseHierarchicalRoce(tilingData)) {
-            auto* count = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.rankSyncInWorldPtr +
-                                                            RANK_SYNC_COUNTER_OFFSET_BYTES +
-                                                            aivCoreIdx_ * RANK_SYNC_COUNTER_SLOT_BYTES);
-            const uint32_t previous = static_cast<uint32_t>(ReadGmByPassDCache(count));
+            auto* count = reinterpret_cast<__gm__ MegaMoeSequence*>(params_.peermemInfo.rankSyncInWorldPtr +
+                                                                     RANK_SYNC_COUNTER_OFFSET_BYTES +
+                                                                     aivCoreIdx_ * RANK_SYNC_COUNTER_SLOT_BYTES);
+            // Store a raw 64-bit launch counter in the first word of the slot.
+            // Other sync phases still use their legacy int32 words in this line.
+            const MegaMoeSequence previous = ReadGmByPassDCache(count);
             tilingData->hierarchicalSequence =
-                NextDomainSequence(previous, tilingData->arena.domain, tilingData->arena.domainBits);
+                NextDomainSequence64(previous, tilingData->arena.domain, tilingData->arena.domainBits);
             if (tilingData->hierarchicalSequence == 0U) trap();
+            WriteGmByPassDCache(count, previous + 1U);
         }
     }
 #endif
@@ -1234,7 +1237,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::PrepareGmmExpertState(E
     if constexpr (WaitForTokenCountReady) {
         if (GetSubBlockIdx() == 0U && !state.expertCountTableReady) {
 #ifdef DEEPEP_EP32_NATIVE
-            WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS), params_.tilingData->hierarchicalSequence);
+            // PLAN_FLAG_SLOTS also carries the native work summary in its high word.
+            // The low word remains the phase-local sequence marker.
+            WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS),
+                                  static_cast<uint32_t>(params_.tilingData->hierarchicalSequence));
 #else
             WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
 #endif
@@ -1390,8 +1396,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
             const uint32_t source = DirectRouteSource(aivJob_.jobIndex);
             if (lane < Direct96::lanes) {
                 // MTE3_S in PackSenderLane certifies all six rows, independently of SQ completion.
-                WriteGmByPassDCache(ClosureSlot(params_, LANE_STAGED_SLOT + lane),
-                                    static_cast<int32_t>(params_.tilingData->hierarchicalSequence));
+                WriteGmByPassDCache(SequenceClosureSlot(params_, LANE_STAGED_SLOT + lane),
+                                    params_.tilingData->hierarchicalSequence);
             } else if (source < 32U) {
                 ResetSyncStatus<TopkWeightsPrefetch>({source, 32U}, params_, resetBatchElementCount_, resetTensor_);
                 SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
@@ -1429,14 +1435,14 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
         }
     } else {
         // Each AIC owns its signal across graph replays. AIV counters advance twice per launch.
-        auto* ready = ClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_);
+        auto* ready = SequenceClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_);
         const auto& arena = params_.tilingData->arena;
-        const uint32_t prev = ReadGmByPassDCache(ready);
-        const uint32_t seq = NextDomainSequence(prev ? (prev >> arena.domainBits) + 1U : 0U,
-                                                arena.domain, arena.domainBits);
+        const MegaMoeSequence prev = ReadGmByPassDCache(ready);
+        const MegaMoeSequence seq = NextDomainSequence64(
+            prev ? (prev >> arena.domainBits) + 1U : 0U, arena.domain, arena.domainBits);
         params_.tilingData->hierarchicalSequence = seq;
         SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
-        WriteGmByPassDCache(ready, static_cast<int32_t>(seq));
+        WriteGmByPassDCache(ready, seq);
     }
 #else
     if (params_.tilingData->bf16Decode) {
@@ -1446,10 +1452,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
         if constexpr (g_coreType == AIC) {
             // The local packer published the device epoch before quant. The captured host epoch is stale on replay.
             const auto sequence = ReadGmByPassDCache(
-                HierarchicalSignalAddress(params_.peermemInfo, HierarchicalSignal::Sequence));
+                HierarchicalSequenceAddress(params_.peermemInfo));
             SharedFp8Projection(true, false);
             SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
-            WriteGmByPassDCache(ClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_), sequence);
+            WriteGmByPassDCache(SequenceClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_), sequence);
         }
     } else if constexpr (g_coreType == AIV) {
 #endif
@@ -1588,12 +1594,12 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
                     const uint32_t first = tile * 256U / 192U;
                     const uint32_t last = (tile * 256U + 255U) / 192U;
                     for (uint32_t i = first; i <= last; ++i)
-                        WaitUntilGmFlagEquals(ClosureSlot(params_, BF16_GMM1_READY_SLOT + i % blockNum_),
+                        WaitUntilGmFlagEquals(SequenceClosureSlot(params_, BF16_GMM1_READY_SLOT + i % blockNum_),
                                               params_.tilingData->hierarchicalSequence);
                 }
 #else
             if (params_.tilingData->bf16Decode && GetSubBlockIdx() == 0U) {
-                WaitUntilGmFlagEquals(ClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_),
+                WaitUntilGmFlagEquals(SequenceClosureSlot(params_, BF16_GMM1_READY_SLOT + blockIdx_),
                                       params_.tilingData->hierarchicalSequence);
 #endif
                 PipeBarrier<PIPE_ALL>();
@@ -1603,7 +1609,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
                 SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
 #ifdef DEEPEP_EP32_NATIVE
                 // All 32 count releases include their reset shard. Only the flag needs this acquire.
-                WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS), params_.tilingData->hierarchicalSequence);
+                WaitUntilGmFlagEquals(ClosureSlot(params_, PLAN_FLAG_SLOTS),
+                                      static_cast<uint32_t>(params_.tilingData->hierarchicalSequence));
                 countEpochReady = true;
 #endif
                 WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(workspace.flagSharedActivationDonePtr) +
@@ -1757,10 +1764,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
 #ifndef DEEPEP_EP32_NATIVE
             if (early) {
                 const uint32_t lane = HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex);
-                WaitUntilGmFlagEquals(ClosureSlot(params_, 96U), params_.tilingData->hierarchicalSequence);
+                WaitUntilGmFlagEquals(SequenceClosureSlot(params_, 96U), params_.tilingData->hierarchicalSequence);
                 RocePublishCommit(params_.peermemInfo.combineReduceCommitPtr + lane * HIERARCHICAL_FLAG_BYTES,
                                   reinterpret_cast<GM_ADDR>(
-                                      HierarchicalSignalAddress(params_.peermemInfo, HierarchicalSignal::Sequence)),
+                                      HierarchicalSequenceAddress(params_.peermemInfo)),
                                   HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), lane + 1U);
             }
 #endif
@@ -1795,7 +1802,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             if (UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr)) {
 #ifndef DEEPEP_EP32_NATIVE
                 if (!owner)
-                    WaitUntilGmFlagEquals(ClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);
+                    WaitUntilGmFlagEquals(SequenceClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);
                 AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
 #endif
             } else {
@@ -1808,13 +1815,13 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
                 const bool posted = UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr);
                 if (!posted)
                     DrainHierarchicalReducedCombine(commonConfig_, params_, hierarchicalCombine_, lane, scratch);
-                auto* commit = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.combineReduceCommitPtr +
+                auto* commit = reinterpret_cast<__gm__ MegaMoeSequence*>(params_.peermemInfo.combineReduceCommitPtr +
                                                                  lane * HIERARCHICAL_FLAG_BYTES);
                 // The generic path commits here. Early owners already posted, including empty lanes.
                 if (!posted)
                     RocePublishCommit(reinterpret_cast<GM_ADDR>(commit),
                                       reinterpret_cast<GM_ADDR>(
-                                          HierarchicalSignalAddress(params_.peermemInfo, HierarchicalSignal::Sequence)),
+                                          HierarchicalSequenceAddress(params_.peermemInfo)),
                                       HierarchicalGateway(rankId_), scratch, lane + 1U);
                 RoceWaitCommit(commit, params_.tilingData->hierarchicalSequence, HierarchicalGateway(rankId_),
                                scratch, lane + 1U);
@@ -1861,14 +1868,14 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
 #endif
 #ifndef DEEPEP_EP32_DIRECT96
         // Unpermute acquired only its row producers. Close the rank before source reuse.
-        WaitUntilGmFlagEquals(ClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);
+        WaitUntilGmFlagEquals(SequenceClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);
         AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
 #endif
         // Direct96's coordinator closes the host and writes all slots before kernel exit.
         // No output worker reads a persistent counter again until the next launch.
         // AIV0 observes the paired reader ACK, AIV1 remains the sole QP1 poster and CQ owner.
         if (aivJob_.jobIndex == 0U)
-            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.combineReduceCommitPtr),
+            RoceWaitCommit(reinterpret_cast<__gm__ MegaMoeSequence*>(params_.peermemInfo.combineReduceCommitPtr),
                            params_.tilingData->hierarchicalSequence, HierarchicalGateway(rankId_));
 #endif
 #else

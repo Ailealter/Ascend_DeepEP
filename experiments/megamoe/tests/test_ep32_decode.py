@@ -37,7 +37,7 @@ struct MteLaunchArgs { const unsigned char* tiling; };
 void EnsureMegaJit() {}
 std::string code;
 int CompiledKernel(std::string, std::string src, bool, bool, bool) { code = src; return 0; }
-void LaunchMte(int, unsigned, unsigned, void*, const MteLaunchArgs&, std::array<uint64_t,46>) {}
+void LaunchMte(int, unsigned, unsigned, void*, const MteLaunchArgs&, std::array<uint64_t,47>) {}
 """
     source += jit[jit.index("std::string MteParameters"):jit.index("// Fixed plan capacity")]
     source += jit[jit.index("std::string launch_ep32_jit"):jit.index("void launch_mega_moe_urma_jit")]
@@ -77,7 +77,7 @@ int main() {
         }
     }
     static_assert(UseNativePlan(true, 0, false) && !UseNativePlan(true, 1, false));
-    unsigned char data[368]{};
+    unsigned char data[376]{};
     auto has = [](const char* s) { return code.find(s) != std::string::npos; };
     Ep32Geometry shapes[] = {{13,6,5120,2304,1}, {12,3,5120,2304,1}, {1,1,1024,256,0},
                              {8,4,4096,1664,2}, {128,32,8192,4096,8}, {4,3,1088,384,1},

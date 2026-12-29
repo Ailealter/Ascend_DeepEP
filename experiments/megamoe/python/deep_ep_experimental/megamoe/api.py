@@ -74,7 +74,7 @@ def _check_fp4_weight_format(weight, name):
 
 
 _DEFAULT_TIMEOUT = 120
-_EP32_PROTOCOL = 1
+_EP32_PROTOCOL = 2
 
 
 class SymmBuffer:
@@ -378,7 +378,11 @@ class SymmBuffer:
 
 
 def renew_ep32_epoch(root, *live_views):
-    """Collectively retire all in-flight EP32 traffic and reset epochs without moving graph addresses."""
+    """Legacy collective cleanup for callers that explicitly retire an EP32 view.
+
+    Invocation sequence rollover is handled by the device-side 64-bit counter, so
+    normal long-running decode does not need to call this function.
+    """
     if not isinstance(root, SymmBuffer) or root._backend_name != "ep32" or root._base is not None:
         raise ValueError("renewal requires an EP32 root")
     with root._lock:

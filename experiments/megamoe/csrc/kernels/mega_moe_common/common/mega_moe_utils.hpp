@@ -634,6 +634,23 @@ __aicore__ inline void WaitUntilGmFlagEquals(__gm__ int32_t* flagAddr, int32_t e
     }
 }
 
+__aicore__ inline void WaitUntilGmSequenceEquals(__gm__ MegaMoeSequence* flagAddr,
+                                                 MegaMoeSequence expectedValue,
+                                                 int64_t pollBackoffCycles = GM_FLAG_POLL_BACKOFF_CYCLES)
+{
+    while (AscendC::ReadGmByPassDCache(flagAddr) != expectedValue) {
+        int64_t startCycle = AscendC::GetSystemCycle();
+        while (AscendC::GetSystemCycle() - startCycle < pollBackoffCycles) {
+        }
+    }
+}
+// 64-bit overload keeps existing sequence call sites explicit at the type boundary.
+__aicore__ inline void WaitUntilGmFlagEquals(__gm__ MegaMoeSequence* flagAddr, MegaMoeSequence expectedValue,
+                                             int64_t pollBackoffCycles = GM_FLAG_POLL_BACKOFF_CYCLES)
+{
+    WaitUntilGmSequenceEquals(flagAddr, expectedValue, pollBackoffCycles);
+}
+
 // 轮询 GM 中的 int32 计数直至不小于目标值，并在两次读取之间加入短暂退避。
 __aicore__ inline void WaitUntilGmFlagAtLeast(__gm__ int32_t* flagAddr, int32_t targetValue)
 {

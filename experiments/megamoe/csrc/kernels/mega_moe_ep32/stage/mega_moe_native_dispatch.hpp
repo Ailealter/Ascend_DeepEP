@@ -62,7 +62,7 @@ __aicore__ inline void PushRow(const Params& p, GM_ADDR* peers, LocalTensor<uint
         // The last SQ fence can still be in flight. Restore the eleventh MTE packet tail.
         DataCopyPad(row, src, {1U, NATIVE_ROW - 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
         SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID3>();
-        row.ReinterpretCast<uint32_t>().SetValue(NATIVE_ROW / 4U - 1U, p.tilingData->hierarchicalSequence);
+        row.ReinterpretCast<uint32_t>().SetValue(NATIVE_ROW / 4U - 1U, static_cast<uint32_t>(p.tilingData->hierarchicalSequence));
         SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID3>();
     } else {
         DataCopy(row, src, NATIVE_ROW);
@@ -103,7 +103,8 @@ __aicore__ inline uint32_t ForwardPriority(const MoeStageCommonConfig& c, const 
     const uint32_t lane = ForwardLane(group, main96);
     if (lane >= 16U || lane >= c.tokenNum) return 0U;
     const auto& mem = p.peermemInfo;
-    const uint32_t source = HierarchicalGateway(c.rankId), seq = p.tilingData->hierarchicalSequence;
+    const uint32_t source = HierarchicalGateway(c.rankId);
+    const uint32_t seq = static_cast<uint32_t>(p.tilingData->hierarchicalSequence);
     auto* end = mem.railTopkIdsRecvPtr + source / 16U * CalcRailTopkIdsSlotBytes(p.tilingData) +
                 CalcRailTopkIdsSlotDataBytes(c.tokenNum, c.topK);
 #ifndef DEEPEP_EP32_DIRECT96
@@ -359,7 +360,7 @@ __aicore__ inline void PostNativeNotice(const MoeStageCommonConfig& c, const Par
     }
     const uint32_t words = hits <= 30U || hits > 126U ? 32U : 128U;
     packet.SetValue(words - 2U, hits);
-    packet.SetValue(words - 1U, static_cast<int32_t>(p.tilingData->hierarchicalSequence));
+    packet.SetValue(words - 1U, static_cast<uint32_t>(p.tilingData->hierarchicalSequence));
     GlobalTensor<int32_t> staging;
     auto* src = notices + (17U + lane) * 512U - words * 4U;
     staging.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(src));
@@ -428,7 +429,7 @@ __aicore__ inline void NativeDispatch(uint32_t job, const MoeStageCommonConfig& 
     const auto& mem = p.peermemInfo;
     auto* full = mem.railTopkIdsRecvPtr + host * cfg.railTopkIdsSlotBytes;
     auto* notices = mem.gatherPtr + 32U * stride;  // 16 incoming + 16 stable SQ sources
-    const uint32_t seq = p.tilingData->hierarchicalSequence;
+    const uint32_t seq = static_cast<uint32_t>(p.tilingData->hierarchicalSequence);
 #if defined(DEEPEP_EP32_DIRECT96)
     if ((job & 1U) && job >= 41U) {
         const uint64_t offset = mem.gatherPtr - mem.rankSyncInWorldPtr + c.rankId * stride;
@@ -475,7 +476,7 @@ __aicore__ inline void NativeDispatch(uint32_t job, const MoeStageCommonConfig& 
         RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(record + bytes) - 1, seq, source);
     } else if (source / 16U != host) {
         auto* end = reinterpret_cast<__gm__ int32_t*>(notices + (source % 16U + 1U) * 512U);
-        RoceWaitCommit(end - 1, seq, source, nullptr, local + 1U);
+        RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(end) - 1, seq, source, nullptr, local + 1U);
         sparseHits = LoadDirectNotice(end, ub.topkIndexTensor);
         loaded = sparseHits >= 0;
     }
@@ -516,8 +517,8 @@ __aicore__ inline void NativeDispatch(uint32_t job, const MoeStageCommonConfig& 
         SyncFuncStatic<HardEvent::S_V, SYNC_EVENT_ID2>();
         StoreCompactPlan(c, p, ub.topkIdsTensor);
         DataSyncBarrier<MemDsbT::DDR>();
-        WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(mem.closurePtr + RETURN_PLAN_SLOT * HIERARCHICAL_FLAG_BYTES),
-                            static_cast<int32_t>(seq));
+        WriteGmByPassDCache(reinterpret_cast<__gm__ MegaMoeSequence*>(mem.closurePtr + RETURN_PLAN_SLOT * HIERARCHICAL_FLAG_BYTES),
+                            static_cast<MegaMoeSequence>(seq));
     }
 #endif
 #ifndef DEEPEP_EP32_DIRECT96

@@ -352,7 +352,7 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
 {
     EnsureMegaJit();
     // DeepJIT passes the tiling by value. Keep the EP32 ABI out of the ordinary MTE translation unit.
-    std::array<uint64_t, 46> tiling;
+    std::array<uint64_t, 47> tiling;
     std::memcpy(tiling.data(), args.tiling, sizeof(tiling));
     std::string spec = "// EP32 v" + std::to_string(megamoe_ep32::kProtocol) + " " +
         std::to_string(s.experts) + "/" + std::to_string(s.topk) + "/" +

@@ -126,9 +126,12 @@ class DeviceCase:
 
 def workspace(args, config, group, torch):
     rank = group.rank()
-    main = SymmBuffer(group, **config["model"], num_max_tokens_per_rank=256 if args.mode == "stress" else 96)
+    capacity = config.get("decode_max_tokens_per_rank", max(config["bs_values"]))
+    if capacity > 256:
+        raise ValueError("EP32 workspace requires decode_max_tokens_per_rank <= 256")
+    main = SymmBuffer(group, **config["model"], num_max_tokens_per_rank=capacity)
     model = dict(config["model"], num_experts=384, num_topk=3)
-    draft = SymmBuffer(group, **model, base=main, num_max_tokens_per_rank=36)
+    draft = SymmBuffer(group, **model, base=main, num_max_tokens_per_rank=min(36, capacity))
     needs = [b._plan.workspace_bytes for b in (main, draft)]
     stream = main._runtime.stream
     report = dict(max_plan_bytes=max(needs), sum_plan_bytes=sum(needs))
@@ -153,20 +156,22 @@ def workspace(args, config, group, torch):
         shared, sh = weights(None, config, rank, "shared", torch)
         def make(buf, model):
             cfg = dict(config, model=model)
-            routed, rh = weights(None, cfg, rank, "routed", torch)
+            routed, rh = weights(None, cfg, rank, "routed", torch, tiled=args.n256)
             results[f"weights/{buf.num_experts}"] = rh + sh
-            return DeviceCase(buf, cfg, "bf16", group, routed, shared)
+            return DeviceCase(buf, cfg, args.input, group, routed, shared)
 
         small, large = make(draft, model), make(main, config["model"])
         start = memory("before_forward")
-        for case, bs in ((small, 17), (large, 96)):
+        small_bs, large_bs = min(17, capacity), min(args.bs, capacity)
+        for case, bs in ((small, small_bs), (large, large_bs)):
             for step in (0, 1):
                 results[f"{bs}/{step}"] = run_step(case, bs, step)
         allocated = memory("after_forward")
         if not max(needs) <= allocated - start < max(needs) + min(needs) // 2:
             raise ValueError(f"Unexpected shared workspace allocation: {report}")
         if args.mode == "stress":
-            for case, sizes in ((small, range(1, 37)), (large, [*range(6, 109, 6), 256])):
+            for case, sizes in ((small, range(1, min(36, capacity) + 1)),
+                                (large, sorted(set([*range(6, capacity + 1, 6), capacity])))):
                 for bs in sizes:
                     run_step(case, bs, 0)
         if args.mode == "graph":
@@ -174,17 +179,17 @@ def workspace(args, config, group, torch):
                 raise ValueError("Eager outputs or weights differ from reference")
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph, stream=stream):
-                large.forward(96)
+                large.forward(large_bs)
             for step in (0, 1, 0):
-                draft_result = run_step(small, 17, step)
-                main_result = run_step(large, 96, step, graph)
-                if (draft_result, main_result) != (results[f"17/{step}"], results[f"96/{step}"]):
+                draft_result = run_step(small, small_bs, step)
+                main_result = run_step(large, large_bs, step, graph)
+                if (draft_result, main_result) != (results[f"{small_bs}/{step}"], results[f"{large_bs}/{step}"]):
                     raise ValueError("Alternating draft eager and main replay changed the result")
             views = [large.routed.expert_views(i) for i in (1, 0)]
             large.routed.update_experts([0, 1], *([v[k] for v in views] for k in ("l1", "l2")),
                                         planar_l1=[v["planar_l1"] for v in views], input_layout="prepared", replace=True)
-            updated = run_step(large, 96, 0)
-            if run_step(large, 96, 0, graph) != updated or updated == results["96/0"]:
+            updated = run_step(large, large_bs, 0)
+            if run_step(large, large_bs, 0, graph) != updated or updated == results[f"{large_bs}/0"]:
                 raise ValueError("Captured routed weight update differs from eager")
             del graph
             report["graph"] = results
@@ -355,9 +360,6 @@ def main():
             parser.error("golden requires --golden")
         golden.prepare(config, WORLD, args.bs, list(range(WORLD)), args.golden, input_kind=args.input)
         return
-    default = (args.bs, args.experts, args.hidden, args.intermediate, args.topk) == (96, 416, 5120, 2304, 6)
-    if args.mode in ("small", "stress", "graph") and (args.input != "bf16" or not default or args.bank or args.n256):
-        parser.error("Workspace modes use the fixed 416/384-expert BF16 fixture")
     needs_golden = args.mode in ("eager", "fixed", "replay") and not (args.bank or args.golden)
     if not args.out or needs_golden or (args.mode == "replay" and not args.reference):
         parser.error("Specify --out, --bank or --golden for accuracy, and --reference for replay")

@@ -156,7 +156,7 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
 __aicore__ inline void AcquireLocalRows(const Params& params, TokenUnpermuteScratch& scratch, uint32_t index)
 {
     uint32_t pending = scratch.producers[index] & ~scratch.acquiredRanks;
-    if (pending && static_cast<uint32_t>(ReadGmByPassDCache(ClosureSlot(params, 97U))) ==
+    if (pending && ReadGmByPassDCache(SequenceClosureSlot(params, 97U)) ==
                        params.tilingData->hierarchicalSequence) {
         DataSyncBarrier<MemDsbT::DDR>();
         scratch.acquiredRanks = 0xffffU;
@@ -164,7 +164,7 @@ __aicore__ inline void AcquireLocalRows(const Params& params, TokenUnpermuteScra
     }
     while (pending) {
         const uint32_t rank = __builtin_ctz(pending);
-        WaitUntilGmFlagEquals(ClosureSlot(params, 80U + rank), params.tilingData->hierarchicalSequence);
+        WaitUntilGmFlagEquals(SequenceClosureSlot(params, 80U + rank), params.tilingData->hierarchicalSequence);
         scratch.acquiredRanks |= 1U << rank;
         pending &= pending - 1U;
     }

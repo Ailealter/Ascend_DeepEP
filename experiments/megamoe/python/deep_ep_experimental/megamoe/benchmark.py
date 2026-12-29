@@ -22,13 +22,25 @@ def load_config(name, bs_values=None):
     if not path.is_file():
         path = files(__package__).joinpath("configs", name + ".json")
     config = json.loads(path.read_text(encoding="utf-8"))
-    required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
+    required = {"schema_version", "model", "warmup", "iters", "seed"}
     if (
         not required <= set(config)
-        or set(config) - required - {"alignment", "activation_clamp", "shared_dtype", "weight_mode"}
+        or set(config) - required - {
+            "bs_values",
+            "alignment",
+            "activation_clamp",
+            "shared_dtype",
+            "weight_mode",
+            "decode_bs_values",
+            "decode_max_tokens_per_rank",
+            "prefill_bs_values",
+            "decode_backend",
+        }
         or config["schema_version"] != 1
     ):
         raise ValueError("Invalid config schema; see the packaged smoke.json")
+    if "bs_values" not in config and "decode_bs_values" not in config:
+        raise ValueError("Config must provide bs_values or decode_bs_values")
     if set(config["model"]) - {"shared_intermediate_hidden", "shared_output_rounding", "activation_clamp", "topk_weights_type"} != {
         "hidden",
         "intermediate_hidden",
@@ -44,9 +56,24 @@ def load_config(name, bs_values=None):
         raise ValueError("topk_weights_type must be 0 or 1")
     if bs_values is not None:
         config["bs_values"] = [int(part) for part in bs_values.split(",")]
+    elif "decode_bs_values" in config:
+        config["bs_values"] = list(config["decode_bs_values"])
     batches = config["bs_values"]
     if not batches or any(type(b) is not int or not 0 < b <= 65536 for b in batches):
         raise ValueError("BS values must be integers in [1,65536]")
+    config["decode_bs_values"] = list(batches)
+    decode_capacity = config.get("decode_max_tokens_per_rank", max(batches))
+    if type(decode_capacity) is not int or not 1 <= decode_capacity <= 65536 or decode_capacity < max(batches):
+        raise ValueError("decode_max_tokens_per_rank must cover every decode BS")
+    config["decode_max_tokens_per_rank"] = decode_capacity
+    if config.get("decode_backend", "auto") not in ("auto", "ep32", "urma", "mte"):
+        raise ValueError("decode_backend must be auto, ep32, urma or mte")
+    prefill = config.get("prefill_bs_values", [])
+    if not isinstance(prefill, list) or any(type(b) is not int or not 1 <= b <= 65536 for b in prefill):
+        raise ValueError("prefill_bs_values must contain positive integers")
+    config["prefill_bs_values"] = list(prefill)
+    if config.get("decode_backend") == "ep32" and decode_capacity > 256:
+        raise ValueError("EP32 decode capacity cannot exceed 256; split prefill into another buffer")
     for name, minimum in (("warmup", 0), ("iters", 1), ("seed", 0)):
         if type(config[name]) is not int or config[name] < minimum:
             raise ValueError(f"Invalid {name}")
@@ -238,7 +265,16 @@ def main():
 def run(args, config, group):
     from .backend import select_backend
 
-    backend = select_backend(group, max(config["bs_values"]), int(os.environ["LOCAL_WORLD_SIZE"]))
+    decode_capacity = config["decode_max_tokens_per_rank"]
+    requested = config.get("decode_backend", "auto")
+    if requested != "auto":
+        existing = os.environ.get("DEEPEP_MEGAMOE_BACKEND")
+        if existing and existing != requested:
+            raise RuntimeError(
+                f"decode_backend={requested} conflicts with DEEPEP_MEGAMOE_BACKEND={existing}"
+            )
+        os.environ["DEEPEP_MEGAMOE_BACKEND"] = requested
+    backend = select_backend(group, decode_capacity, int(os.environ["LOCAL_WORLD_SIZE"]), phase="decode")
     urma = backend == "urma"
     import torch
     from .api import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
@@ -300,6 +336,9 @@ def run(args, config, group):
         timer_ranks=timer_ranks,
         host_coordination="tcpstore",
         backend=backend,
+        requested_backend=requested,
+        decode_capacity=decode_capacity,
+        prefill_bs_values=config.get("prefill_bs_values", []),
         device_communication=("shmem_mte_udma" if urma else "shmem_mte_roce" if world == 32 and int(os.environ["LOCAL_WORLD_SIZE"]) == 16 else "shmem_mte"),
         api="fp8_fp4_mega_moe",
         numerical_contract=("ascend_pre_quant_route_weight_v1" if config["model"].get("topk_weights_type", 0) else "ascend_post_gmm2_route_weight_v1"),
@@ -325,7 +364,7 @@ def run(args, config, group):
         raise ValueError("--dual-reference requires --mode accuracy")
     buffer = SymmBuffer(
         group,
-        num_max_tokens_per_rank=max(config["bs_values"]),
+        num_max_tokens_per_rank=decode_capacity,
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
         **{k: v for k, v in model.items() if k not in ("shared_intermediate_hidden", "shared_output_rounding", "activation_clamp")},
     )
@@ -430,6 +469,10 @@ def run(args, config, group):
             symmetric_buffer_bytes=buffer.num_bytes,
             prepared_bs=bs,
             max_tokens=buffer.num_max_tokens_per_rank,
+            backend=backend,
+            requested_backend=requested,
+            native_enabled=bool(getattr(buffer._plan, "native_enabled", False)) if buffer._plan is not None else False,
+            ep32_variant=getattr(buffer._plan, "ep32_variant", "") if buffer._plan is not None else "",
         )
         (case / "resources.json").write_text(json.dumps(resources, indent=2), encoding="utf-8")
         timer, error = None, None

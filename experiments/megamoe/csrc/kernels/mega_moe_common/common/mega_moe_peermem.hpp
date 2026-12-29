@@ -174,6 +174,14 @@ HOST_DEVICE uint32_t NextDomainSequence(uint32_t previous, uint32_t domain, uint
     return ((previous + 1U) << bits) | domain;
 }
 
+// The invocation counter is persisted in the 64-byte rank-sync slot as a
+// uint64. Existing phase-local int32 words in the same slot remain unchanged.
+HOST_DEVICE MegaMoeSequence NextDomainSequence64(MegaMoeSequence previous, uint32_t domain, uint32_t bits)
+{
+    if (bits >= 63U || previous > ((~MegaMoeSequence{0}) >> bits) - 2U) return 0U;
+    return ((previous + 1U) << bits) | static_cast<MegaMoeSequence>(domain);
+}
+
 HOST_DEVICE uint32_t RouteGatherSlot(uint32_t rank)
 {
     return rank / 16U * 16U + rank % 4U * 4U + rank % 16U / 4U;
@@ -513,9 +521,9 @@ HOST_DEVICE int64_t CalcGatewayCombineReduceUbBytes(const MegaMoeTilingData* t, 
     return reduceBytes > readyBytes ? reduceBytes : readyBytes;
 }
 
-HOST_DEVICE int32_t RailPacketMarker(const MegaMoeTilingData* tilingData, uint32_t epoch, uint32_t totalItems)
+HOST_DEVICE uint32_t RailPacketMarker(const MegaMoeTilingData* tilingData, uint32_t epoch, uint32_t totalItems)
 {
-    return static_cast<int32_t>(UseHierarchicalRoce(tilingData) ? tilingData->hierarchicalSequence
+    return static_cast<uint32_t>(UseHierarchicalRoce(tilingData) ? tilingData->hierarchicalSequence
                                                                 : (epoch << 24) | totalItems);
 }
 
@@ -855,6 +863,14 @@ struct PeermemInfo {
 __aicore__ inline __gm__ int32_t* HierarchicalSignalAddress(const PeermemInfo& info, HierarchicalSignal signal)
 {
     return reinterpret_cast<__gm__ int32_t*>(info.hierarchicalControlPtr + HierarchicalSignalOffset(signal));
+}
+
+// Sequence owns the first eight bytes of its control cache line. Other
+// HierarchicalSignal lines continue to expose their original int32 flags.
+__aicore__ inline __gm__ MegaMoeSequence* HierarchicalSequenceAddress(const PeermemInfo& info)
+{
+    return reinterpret_cast<__gm__ MegaMoeSequence*>(
+        info.hierarchicalControlPtr + HierarchicalSignalOffset(HierarchicalSignal::Sequence));
 }
 #endif
 #else

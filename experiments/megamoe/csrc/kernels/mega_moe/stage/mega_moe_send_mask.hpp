@@ -18,7 +18,7 @@ using namespace AscendC;
 
 // Route metadata can arrive out of order over MTE. Sample every 32-byte
 // packet trailer before forwarding a stripe or consuming a source record.
-__aicore__ inline void AcquireRoutePackets(GM_ADDR record, uint32_t packets, uint32_t sequence,
+__aicore__ inline void AcquireRoutePackets(GM_ADDR record, uint32_t packets, MegaMoeSequence sequence,
                                            LocalTensor<int32_t>& storage)
 {
     auto snapshot = storage.template ReinterpretCast<uint32_t>();
@@ -31,7 +31,7 @@ __aicore__ inline void AcquireRoutePackets(GM_ADDR record, uint32_t packets, uin
         SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
         asc_vf_call<CheckGatewayCombinePacketsVF>(reinterpret_cast<__ubuf__ uint32_t*>(snapshot.GetPhyAddr()),
                                                   reinterpret_cast<__ubuf__ uint32_t*>(result.GetPhyAddr()), packets,
-                                                  1U, 1U, sequence);
+                                                  1U, 1U, static_cast<uint32_t>(sequence));
         SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
     } while (result.GetValue(0U) != 1U);
     SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
@@ -572,7 +572,8 @@ __aicore__ inline void SendTopkIdsToRailServer(const MoeStageCommonConfig& commo
 #endif
     const uint32_t epoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
 #ifdef DEEPEP_MEGAMOE_ROCE
-    const int32_t marker = RailPacketMarker(params.tilingData, epoch, static_cast<uint32_t>(totalItems));
+    const int32_t marker = static_cast<int32_t>(RailPacketMarker(params.tilingData, epoch,
+                                                                  static_cast<uint32_t>(totalItems)));
 #else
     const int32_t marker = static_cast<int32_t>((epoch << 24) | static_cast<uint32_t>(totalItems));
 #endif

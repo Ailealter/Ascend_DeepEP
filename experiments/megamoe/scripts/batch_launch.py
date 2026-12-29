@@ -82,6 +82,10 @@ def make_plan(args):
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if args.bs_values is not None:
         config["bs_values"] = [int(value) for value in args.bs_values.split(",")]
+    elif "decode_bs_values" in config:
+        # Decode BS is the runnable sweep. Prefill values are metadata for a
+        # separate buffer and must not silently enter the same EP32 job.
+        config["bs_values"] = list(config["decode_bs_values"])
     batches = config["bs_values"]
     if (
         not batches
@@ -91,6 +95,8 @@ def make_plan(args):
         raise ValueError("BS values must be distinct integers in [1,65536]")
     if config["model"]["num_experts"] % args.ep_size:
         raise ValueError("Global experts must divide EP size")
+    if config.get("decode_backend") == "ep32" and max(batches) > 256:
+        raise ValueError("EP32 decode capacity cannot exceed 256; split prefill into another job")
     if (
         not all(1024 <= port <= 65535 for port in (args.master_port, args.shmem_port))
         or args.master_port == args.shmem_port

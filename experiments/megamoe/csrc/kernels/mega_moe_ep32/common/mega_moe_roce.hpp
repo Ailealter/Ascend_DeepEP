@@ -165,6 +165,46 @@ __aicore__ inline bool RoceTestFlagEquals(__gm__ int32_t* flag, uint32_t sequenc
 #endif
 }
 
+// The SDK signal primitive is still used on the low word to invalidate the
+// cache line. The final equality check reads the complete 64-bit sequence from
+// the same line, so the high word is part of the protocol and cannot be lost.
+__aicore__ inline void RoceWaitFlagEquals(__gm__ MegaMoeSequence* flag, MegaMoeSequence sequence,
+                                          uint32_t peer = 0U, __ubuf__ uint8_t* scratch = nullptr,
+                                          RoceWaitKind kind = RoceWaitKind::Commit,
+                                          uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX, uint32_t token = ~0U)
+{
+    auto* low = reinterpret_cast<__gm__ int32_t*>(flag);
+#if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825) && (defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__))
+    RoceWaitState state;
+    for (;;) {
+        while (aclshmem_int32_test(low, ACLSHMEM_CMP_EQ, static_cast<int32_t>(sequence)) == 0) {
+            RoceCheckWait(state, peer, scratch, kind, static_cast<uint32_t>(sequence), 0U, low, qpIndex, token);
+        }
+        if (AscendC::ReadGmByPassDCache(flag) == sequence) return;
+    }
+#else
+    (void)peer;
+    (void)scratch;
+    (void)kind;
+    (void)qpIndex;
+    (void)token;
+    for (;;) {
+        aclshmem_signal_wait_until(low, ACLSHMEM_CMP_EQ, static_cast<int32_t>(sequence));
+        if (AscendC::ReadGmByPassDCache(flag) == sequence) return;
+    }
+#endif
+}
+
+__aicore__ inline bool RoceTestFlagEquals(__gm__ MegaMoeSequence* flag, MegaMoeSequence sequence)
+{
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+    if (aclshmem_int32_test(reinterpret_cast<__gm__ int32_t*>(flag), ACLSHMEM_CMP_EQ,
+                            static_cast<int32_t>(sequence)) == 0)
+        return false;
+#endif
+    return AscendC::ReadGmByPassDCache(flag) == sequence;
+}
+
 // Both operands are LOCAL symmetric-heap addresses, including the destination.
 // SHMEM applies the destination PE translation. A mapped peer GM address is invalid here.
 // Producers must drain their MTE3 writes before publishing readiness to this owner;
@@ -204,7 +244,7 @@ __aicore__ inline void RoceQuiet(uint32_t peer, __ubuf__ uint8_t* scratch, uint3
 
 // HNS_1825 hardware puts SO on the final 2KiB fragment automatically. Its contract
 // orders all preceding WQEs on this QP into remote GM before that fragment becomes
-// visible; this 4B commit occupies a single fragment. No SHMEM SO bit is needed.
+// visible; this 8B sequence commit occupies a single fragment. No SHMEM SO bit is needed.
 // Posting therefore publishes readiness without waiting for local completion.
 // This hardware contract is not assumed for XSCALE, which retains both Quiets.
 // HNS sources, including Sequence, stay immutable until RoceFinishOutstanding.
@@ -216,7 +256,7 @@ __aicore__ inline void RocePublishCommit(GM_ADDR dstFlagLocalSym, GM_ADDR srcSeq
 #if !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     RoceQuiet(peer, scratch, qpIndex);
 #endif
-    RocePutBytes(dstFlagLocalSym, srcSeqLocalSym, sizeof(uint32_t), peer, scratch, qpIndex);
+    RocePutBytes(dstFlagLocalSym, srcSeqLocalSym, sizeof(MegaMoeSequence), peer, scratch, qpIndex);
 #if !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     RoceQuiet(peer, scratch, qpIndex);
 #endif
@@ -267,6 +307,14 @@ __aicore__ inline uint32_t NativeSqTicket(uint32_t peer, uint32_t qp, __ubuf__ u
 // the last aligned 512B packet of a Write: packet visibility is indivisible and
 // every packet in the final 2KiB fragment carries SO. Other backends must not
 // infer completion from an ordinary MTE packet-tail flag.
+__aicore__ inline void RoceWaitCommit(__gm__ MegaMoeSequence* localFlag, MegaMoeSequence sequence,
+                                      uint32_t peer = 0U, __ubuf__ uint8_t* scratch = nullptr,
+                                      uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX, uint32_t token = ~0U)
+{
+    RoceWaitFlagEquals(localFlag, sequence, peer, scratch, RoceWaitKind::Commit, qpIndex, token);
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(static_cast<AscendC::TEventID>(MEGAMOE_ROCE_EVENT_ID));
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(static_cast<AscendC::TEventID>(MEGAMOE_ROCE_EVENT_ID));
+}
 __aicore__ inline void RoceWaitCommit(__gm__ int32_t* localFlag, uint32_t sequence,
                                       uint32_t peer = 0U, __ubuf__ uint8_t* scratch = nullptr,
                                       uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX, uint32_t token = ~0U)

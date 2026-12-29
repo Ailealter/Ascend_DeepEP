@@ -22,12 +22,12 @@ __aicore__ inline void AcquireHierarchicalGatewayPayload(const BlockWorkspaceCon
         return;
     }
     constexpr uint32_t blockBytes = 32U;
-    constexpr uint32_t wordsPerBlock = blockBytes / sizeof(int32_t);
+    constexpr uint32_t wordsPerBlock = blockBytes / sizeof(MegaMoeSequence);
     constexpr uint32_t fullReadyMask = (uint32_t(1) << HIERARCHICAL_RANKS_PER_HOST) - 1U;
     static_assert(HIERARCHICAL_ROCE_UB_BYTES >= HIERARCHICAL_RANKS_PER_HOST * blockBytes);
-    GlobalTensor<int32_t> flags;
-    flags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.gatewayPayloadReadyPtr));
-    LocalTensor<int32_t> snapshot(TPosition::VECCALC, params.tilingData->roceScratchUbOffset,
+    GlobalTensor<MegaMoeSequence> flags;
+    flags.SetGlobalBuffer(reinterpret_cast<__gm__ MegaMoeSequence*>(params.peermemInfo.gatewayPayloadReadyPtr));
+    LocalTensor<MegaMoeSequence> snapshot(TPosition::VECCALC, params.tilingData->roceScratchUbOffset,
                                   HIERARCHICAL_RANKS_PER_HOST * wordsPerBlock);
     uint32_t readyMask;
     do {
@@ -40,7 +40,7 @@ __aicore__ inline void AcquireHierarchicalGatewayPayload(const BlockWorkspaceCon
         SyncFuncStatic<HardEvent::MTE2_S, 7U>();
         readyMask = 0U;
         for (uint32_t slot = 0U; slot < HIERARCHICAL_RANKS_PER_HOST; ++slot) {
-            if (static_cast<uint32_t>(snapshot.GetValue(slot * wordsPerBlock)) ==
+            if (snapshot.GetValue(slot * wordsPerBlock) ==
                 params.tilingData->hierarchicalSequence) {
                 readyMask |= uint32_t(1) << slot;
             }

@@ -15,6 +15,10 @@ __aicore__ inline __ubuf__ uint8_t* HierarchicalRoceScratch(const Params& params
 
 __aicore__ inline void PublishHierarchicalLocalSignal(const Params& params, HierarchicalSignal signal)
 {
+    if (signal == HierarchicalSignal::Sequence) {
+        WriteGmByPassDCache(HierarchicalSequenceAddress(params.peermemInfo), params.tilingData->hierarchicalSequence);
+        return;
+    }
     WriteGmByPassDCache(HierarchicalSignalAddress(params.peermemInfo, signal),
                         static_cast<int32_t>(params.tilingData->hierarchicalSequence));
 }
@@ -23,13 +27,22 @@ __aicore__ inline void WaitHierarchicalLocalSignal(const Params& params, Hierarc
                                                    __ubuf__ uint8_t* scratch = nullptr)
 {
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
-    RoceWaitFlagEquals(HierarchicalSignalAddress(params.peermemInfo, signal), params.tilingData->hierarchicalSequence,
-                       peer, scratch, RoceWaitKind::LocalReadiness);
+    if (signal == HierarchicalSignal::Sequence) {
+        RoceWaitFlagEquals(HierarchicalSequenceAddress(params.peermemInfo), params.tilingData->hierarchicalSequence,
+                           peer, scratch, RoceWaitKind::LocalReadiness);
+    } else {
+        RoceWaitFlagEquals(HierarchicalSignalAddress(params.peermemInfo, signal),
+                           static_cast<uint32_t>(params.tilingData->hierarchicalSequence),
+                           peer, scratch, RoceWaitKind::LocalReadiness);
+    }
 #else
     (void)peer;
     (void)scratch;
-    WaitUntilGmFlagEquals(HierarchicalSignalAddress(params.peermemInfo, signal),
-                          static_cast<int32_t>(params.tilingData->hierarchicalSequence));
+    if (signal == HierarchicalSignal::Sequence)
+        WaitUntilGmSequenceEquals(HierarchicalSequenceAddress(params.peermemInfo), params.tilingData->hierarchicalSequence);
+    else
+        WaitUntilGmFlagEquals(HierarchicalSignalAddress(params.peermemInfo, signal),
+                              static_cast<int32_t>(params.tilingData->hierarchicalSequence));
 #endif
     SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();
 }
@@ -92,14 +105,14 @@ __aicore__ inline void PostHierarchicalDispatch(const MoeStageCommonConfig& comm
     // quiet/commit/quiet protocol before posting the independent payload.
     RocePublishCommit(
         reinterpret_cast<GM_ADDR>(HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::NetMetaCommit)),
-        reinterpret_cast<GM_ADDR>(HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::Sequence)), gateway,
+        reinterpret_cast<GM_ADDR>(HierarchicalSequenceAddress(params.peermemInfo)), gateway,
         roceScratch);
 #endif
 }
 
-__aicore__ inline __gm__ int32_t* HierarchicalPayloadCommit(const Params& params, uint32_t lane)
+__aicore__ inline __gm__ MegaMoeSequence* HierarchicalPayloadCommit(const Params& params, uint32_t lane)
 {
-    return reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.hierarchicalControlPtr +
+    return reinterpret_cast<__gm__ MegaMoeSequence*>(params.peermemInfo.hierarchicalControlPtr +
                                              HierarchicalSignalOffset(HierarchicalSignal::NetPayloadCommit) +
                                              lane * HIERARCHICAL_FLAG_BYTES);
 }
@@ -121,7 +134,7 @@ __aicore__ inline void PostHierarchicalPayloadLane(const MoeStageCommonConfig& c
     // Empty lanes still commit. Only this QP can certify its own preceding Put.
     RocePublishCommit(
         reinterpret_cast<GM_ADDR>(HierarchicalPayloadCommit(params, lane)),
-        reinterpret_cast<GM_ADDR>(HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::Sequence)), gateway,
+        reinterpret_cast<GM_ADDR>(HierarchicalSequenceAddress(params.peermemInfo)), gateway,
         scratch, lane + 1U);
 #endif
 }
@@ -216,7 +229,7 @@ __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeSta
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
                 auto* marker = reinterpret_cast<__gm__ int32_t*>(ids + bytes) - 1;
 #else
-                auto* marker = HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::NetMetaCommit);
+                auto* marker = reinterpret_cast<__gm__ MegaMoeSequence*>(HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::NetMetaCommit));
 #endif
                 RoceWaitCommit(marker, params.tilingData->hierarchicalSequence, HierarchicalGateway(common.rankId));
             }
@@ -226,7 +239,7 @@ __aicore__ inline void GatherRouteStripes(const AivJobContext& job, const MoeSta
         } else if (job.jobIndex == 4U) {
             const uint32_t first = sourceHost * 16U + lane * 4U;
             AcquireRoutePackets(params.peermemInfo.gatherPtr + first * bytes, 4U * bytes / RAIL_PACKET_BYTES,
-                                params.tilingData->hierarchicalSequence, scratch.topkIndexTensor);
+                                static_cast<uint32_t>(params.tilingData->hierarchicalSequence), scratch.topkIndexTensor);
             BroadcastRouteBlock(peers, offset + first * bytes, params.peermemInfo.gatherPtr + first * bytes, 4U * bytes,
                                 host * 16U + mesh * 4U, 1U, lane, params);
         }
@@ -303,7 +316,7 @@ __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& jo
                                           CalcRailTopkIdsSlotDataBytes(common.tokenNum, common.topK) - sizeof(int32_t);
             auto* marker = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.railTopkIdsRecvPtr + markerOffset);
 #else
-            auto* marker = HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::NetMetaCommit);
+            auto* marker = reinterpret_cast<__gm__ MegaMoeSequence*>(HierarchicalSignalAddress(params.peermemInfo, HierarchicalSignal::NetMetaCommit));
 #endif
             RoceWaitCommit(marker, params.tilingData->hierarchicalSequence,
                            HierarchicalGateway(common.rankId));
@@ -357,7 +370,8 @@ __aicore__ inline uint32_t ProbePayloadLanes(const MoeStageCommonConfig& common,
         SyncFuncStatic<HardEvent::MTE2_S, MEGAMOE_ROCE_EVENT_ID>();
         for (; submitted; submitted &= submitted - 1U) {
             const uint32_t lane = __builtin_ctz(submitted);
-            if (snapshot.GetValue((lane + 1U) * words - 1U) == params.tilingData->hierarchicalSequence)
+            if (snapshot.GetValue((lane + 1U) * words - 1U) ==
+                static_cast<uint32_t>(params.tilingData->hierarchicalSequence))
                 ready |= 1U << lane;
         }
         SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();
@@ -459,9 +473,9 @@ __aicore__ inline void FinishHierarchicalDispatch(const AivJobContext& job, cons
         AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
         for (uint32_t localRank = half * 8U; localRank < (half + 1U) * 8U; ++localRank) {
             const uint32_t peer = firstRank + localRank;
-            auto* ready = reinterpret_cast<__gm__ int32_t*>(
+            auto* ready = reinterpret_cast<__gm__ MegaMoeSequence*>(
                 (peer == common.rankId ? params.peermemInfo.rankSyncInWorldPtr : g_winRankAddr_[peer]) + offset);
-            WriteGmByPassDCache(ready, static_cast<int32_t>(params.tilingData->hierarchicalSequence));
+            WriteGmByPassDCache(ready, params.tilingData->hierarchicalSequence);
         }
         AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     }
@@ -473,6 +487,13 @@ __aicore__ inline void FinishHierarchicalDispatch(const AivJobContext& job, cons
 __aicore__ inline __gm__ int32_t* ClosureSlot(const Params& params, uint32_t slot)
 {
     return reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.closurePtr + slot * HIERARCHICAL_FLAG_BYTES);
+}
+
+// Sequence-bearing closure slots use an aligned 64-bit word. Counter closures
+// continue to use ClosureSlot and retain their 32-bit layout.
+__aicore__ inline __gm__ MegaMoeSequence* SequenceClosureSlot(const Params& params, uint32_t slot)
+{
+    return reinterpret_cast<__gm__ MegaMoeSequence*>(params.peermemInfo.closurePtr + slot * HIERARCHICAL_FLAG_BYTES);
 }
 
 #ifdef DEEPEP_EP32_NATIVE
@@ -511,8 +532,8 @@ __aicore__ inline void PublishCoreClosure(const Params& params, uint32_t block, 
 #endif
     PipeBarrier<PIPE_ALL>();
     DataSyncBarrier<MemDsbT::DDR>();
-    WriteGmByPassDCache(ClosureSlot(params, block + (producers ? 32U : 0U)),
-                        static_cast<int32_t>(params.tilingData->hierarchicalSequence));
+    WriteGmByPassDCache(SequenceClosureSlot(params, block + (producers ? 32U : 0U)),
+                        params.tilingData->hierarchicalSequence);
 }
 
 // The reader coordinator can poll between foreground tasks. Retain cursors:
@@ -528,7 +549,7 @@ __aicore__ inline bool ProgressHostClosure(const Params& params, uint32_t rank, 
                                            HostClosureCursor& cursor)
 {
     if (cursor.closed) return true;
-    const uint32_t seq = params.tilingData->hierarchicalSequence;
+    const MegaMoeSequence seq = params.tilingData->hierarchicalSequence;
 #ifdef DEEPEP_EP32_NATIVE
     if (producers) {
         while (cursor.core < 4U) {
@@ -544,7 +565,7 @@ __aicore__ inline bool ProgressHostClosure(const Params& params, uint32_t rank, 
 #endif
 #ifndef DEEPEP_EP32_DIRECT96
     while (cursor.core < params.tilingData->aicNum) {
-        if (static_cast<uint32_t>(ReadGmByPassDCache(ClosureSlot(params, cursor.core + (producers ? 32U : 0U)))) != seq)
+        if (ReadGmByPassDCache(SequenceClosureSlot(params, cursor.core + (producers ? 32U : 0U))) != seq)
             return false;
         ++cursor.core;
     }
@@ -556,15 +577,15 @@ __aicore__ inline bool ProgressHostClosure(const Params& params, uint32_t rank, 
         const uint64_t offset = params.peermemInfo.closurePtr - params.peermemInfo.rankSyncInWorldPtr +
                                 (first + rank - host) * HIERARCHICAL_FLAG_BYTES;
         for (uint32_t r = host; r < host + 16U; ++r)
-            WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(g_winRankAddr_[r] + offset), static_cast<int32_t>(seq));
+            WriteGmByPassDCache(reinterpret_cast<__gm__ MegaMoeSequence*>(g_winRankAddr_[r] + offset), seq);
         cursor.broadcast = true;
     }
     while (cursor.peer < 16U) {
-        if (static_cast<uint32_t>(ReadGmByPassDCache(ClosureSlot(params, first + cursor.peer))) != seq) return false;
+        if (ReadGmByPassDCache(SequenceClosureSlot(params, first + cursor.peer)) != seq) return false;
         ++cursor.peer;
     }
     DataSyncBarrier<MemDsbT::DDR>();
-    WriteGmByPassDCache(ClosureSlot(params, producers ? 97U : 96U), static_cast<int32_t>(seq));
+    WriteGmByPassDCache(SequenceClosureSlot(params, producers ? 97U : 96U), seq);
     cursor.closed = true;
     return true;
 }

@@ -55,7 +55,7 @@ __aicore__ inline uint32_t GatewayCombinePacketReadyMask(const Params& params, u
     SyncFuncStatic<HardEvent::MTE2_V, MEGAMOE_ROCE_EVENT_ID>();
     asc_vf_call<CheckGatewayCombinePacketsVF>(reinterpret_cast<__ubuf__ uint32_t*>(snapshot.GetPhyAddr()),
                                               reinterpret_cast<__ubuf__ uint32_t*>(result.GetPhyAddr()), packets, topK,
-                                              mask, params.tilingData->hierarchicalSequence);
+                                              mask, static_cast<uint32_t>(params.tilingData->hierarchicalSequence));
     SyncFuncStatic<HardEvent::V_S, MEGAMOE_ROCE_EVENT_ID>();
     const uint32_t ready = result.GetValue(0U);
     // Reduction's MTE2 may reuse the status bytes as input immediately.
@@ -89,8 +89,8 @@ __aicore__ inline void InitializeHierarchicalReducedCombine(const MoeStageCommon
 #endif
 #ifdef DEEPEP_EP32_DIRECT96
     // Payload and return posts on each paired QP share one AIV1 in program order.
-    auto* ready = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.closurePtr + RETURN_PLAN_SLOT * HIERARCHICAL_FLAG_BYTES);
-    if (static_cast<uint32_t>(ReadGmByPassDCache(ready)) != params.tilingData->hierarchicalSequence) return;
+    auto* ready = reinterpret_cast<__gm__ MegaMoeSequence*>(params.peermemInfo.closurePtr + RETURN_PLAN_SLOT * HIERARCHICAL_FLAG_BYTES);
+    if (ReadGmByPassDCache(ready) != params.tilingData->hierarchicalSequence) return;
     DataSyncBarrier<MemDsbT::DDR>();
     // This plan follows the peer's next full rail. Its prior kernel acquired every posted
     // partial before exit. Empty rows have no WQE, and input tickets use a disjoint ring.

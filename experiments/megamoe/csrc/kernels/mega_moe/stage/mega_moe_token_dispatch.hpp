@@ -344,10 +344,10 @@ __aicore__ inline void ProgressPushedRow(const TokenDispatchConfig& context, con
         else
             input = {mem.dispatchPacketPtr + E0Offset(p.tilingData, row.source) + token * NATIVE_ROW, NATIVE_ROW, token};
     }
-    const uint32_t token = input.token, seq = p.tilingData->hierarchicalSequence;
+    const uint32_t token = input.token, seq = static_cast<uint32_t>(p.tilingData->hierarchicalSequence);
     const bool self = input.bytes == NATIVE_DATA, direct = input.bytes == NATIVE_ROW - 32U;
 #else
-    const uint32_t token = row.route / p.tilingData->topK, seq = p.tilingData->hierarchicalSequence;
+    const uint32_t token = row.route / p.tilingData->topK, seq = static_cast<uint32_t>(p.tilingData->hierarchicalSequence);
     const bool self = row.source == q.pushRank, direct = row.source == HierarchicalGateway(q.pushRank);
 #endif
     auto buf = GetDispatchCopyBuffer(context, scratch, slot).template ReinterpretCast<uint8_t>();
@@ -537,8 +537,8 @@ __aicore__ inline void ObserveDispatchGateway(const Params& params, uint32_t sou
     const uint32_t bit = 1U << slot;
     if (scratch.gatewayReady & bit) return;
     auto* hint =
-        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.gatewayPayloadReadyPtr + slot * HIERARCHICAL_FLAG_BYTES);
-    if (static_cast<uint32_t>(ReadGmByPassDCache(hint)) == params.tilingData->hierarchicalSequence) {
+        reinterpret_cast<__gm__ MegaMoeSequence*>(params.peermemInfo.gatewayPayloadReadyPtr + slot * HIERARCHICAL_FLAG_BYTES);
+    if (ReadGmByPassDCache(hint) == params.tilingData->hierarchicalSequence) {
         SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();
         scratch.gatewayReady |= bit;
     }
@@ -667,7 +667,7 @@ __aicore__ inline uint32_t ReadyDispatchRows(const TokenDispatchConfig& context,
             auto* lanes = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.gatewayPayloadReadyPtr +
                                                            slot * HIERARCHICAL_FLAG_BYTES + GATEWAY_LANE_OFFSET);
             if (static_cast<uint32_t>(ReadGmByPassDCache(lanes + token % HIERARCHICAL_DISPATCH_QPS)) ==
-                params.tilingData->hierarchicalSequence) {
+                static_cast<uint32_t>(params.tilingData->hierarchicalSequence)) {
                 acquired |= 1U << j;
                 laneHit = true;  // Never promote a lane proof to gatewayReady or a reader ACK.
             }
@@ -711,7 +711,7 @@ __aicore__ inline uint32_t ReadyDispatchRows(const TokenDispatchConfig& context,
     SyncFuncStatic<HardEvent::MTE2_V, MEGAMOE_ROCE_EVENT_ID>();
     asc_vf_call<CheckGatewayCombinePacketsVF>(reinterpret_cast<__ubuf__ uint32_t*>(snapshot.GetPhyAddr()),
                                               reinterpret_cast<__ubuf__ uint32_t*>(result.GetPhyAddr()), packets, n,
-                                              pending, params.tilingData->hierarchicalSequence);
+                                              pending, static_cast<uint32_t>(params.tilingData->hierarchicalSequence));
     SyncFuncStatic<HardEvent::V_S, MEGAMOE_ROCE_EVENT_ID>();
     const uint32_t ready = result.GetValue(0);
     SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();

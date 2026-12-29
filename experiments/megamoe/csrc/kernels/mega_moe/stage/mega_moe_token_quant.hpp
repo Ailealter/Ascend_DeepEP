@@ -102,7 +102,7 @@ __aicore__ inline void StoreDispatchPackets(LocalTensor<uint8_t> row, LocalTenso
     PipeBarrier<PIPE_V>();
     asc_vf_call<PackDispatchVF>(reinterpret_cast<__ubuf__ uint32_t*>(row.GetPhyAddr()),
                                 reinterpret_cast<__ubuf__ uint32_t*>(packet.GetPhyAddr()), bytes / sizeof(uint32_t),
-                                packets, params.tilingData->hierarchicalSequence);
+                                packets, static_cast<uint32_t>(params.tilingData->hierarchicalSequence));
     SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID5>();
     GlobalTensor<uint8_t> destination;
     destination.SetGlobalBuffer(params.peermemInfo.dispatchPacketPtr);

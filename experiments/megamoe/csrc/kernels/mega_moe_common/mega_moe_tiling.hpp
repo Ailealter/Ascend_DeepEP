@@ -13,6 +13,14 @@
 #include <cstdint>
 #include "kernel_tiling/kernel_tiling.h"
 
+// Invocation identity is carried by the EP32 transport protocol. The old
+// 32-bit field exhausted during a long-running decode job and forced callers
+// to recreate SymmBuffer. Phase-local counters stay narrow, while the
+// cross-rank invocation identity is 64-bit at the ABI boundary.
+using MegaMoeSequence = uint64_t;
+static_assert(sizeof(MegaMoeSequence) == 8 && alignof(MegaMoeSequence) == 8,
+              "MegaMoE sequence ABI must remain an aligned uint64");
+
 // MegaMoe adaptive UB buffer policy shared by host tiling and kernel address binding.
 // 实际 UB 预算由 host tiling 从平台获取，并通过 availableUbBytes 参与以下配置计算。
 
@@ -236,7 +244,7 @@ struct MegaMoeTilingData {
     uint32_t roceScratchUbOffset;
     // Nonzero invocation ID owned by SymmBuffer, independent of BS-specific Plans
     // and of the original 7-bit route/count epoch. Never wrap in a live buffer.
-    uint32_t hierarchicalSequence;
+    MegaMoeSequence hierarchicalSequence;
     // Gather stripes retire at the input barrier. RoCE and probes also run during routed GMM.
     uint32_t routeStripeUbOffset;
     MegaMoeArenaOffsets arena;

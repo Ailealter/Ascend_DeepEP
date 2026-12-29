@@ -285,8 +285,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                              private_offset, symmetric_bytes, tiling_.arena, controls, payload);
     TORCH_CHECK(domain < 64 && private_offset >= 0 && private_offset % 512 == 0 &&
                 private_offset + controls <= symmetric_bytes - payload, "Invalid EP32 view allocation");
-    static_assert(sizeof(Ep32TilingData) == 368, "MegaMoE tiling ABI changed");
-    static_assert(offsetof(Ep32TilingData, weightLayout) == 53 && offsetof(Ep32TilingData, arena) == 232);
+    static_assert(sizeof(Ep32TilingData) == 376, "MegaMoE tiling ABI changed");
+    static_assert(offsetof(Ep32TilingData, weightLayout) == 53 && offsetof(Ep32TilingData, arena) == 240);
     regular_ = std::make_unique<Ep32TilingData>(tiling_);
     workspace_bytes_ = 0;
     const uint64_t native_address = symmetric_address + symmetric_bytes + (base ? window : 0);
@@ -380,8 +380,8 @@ void Plan::launch(megamoe::MteLaunchArgs& args, const torch::Tensor& x, const c1
     const auto topk = tiling_.topK, experts = tiling_.moeExpertPerRank, hidden = tiling_.hiddenDim;
     TORCH_CHECK(h >= 1024 && h <= 8192 && h % 32 == 0 && topk >= 1 && topk <= 32, "Invalid EP32 input shape");
     TORCH_CHECK(!MegaMoeImpl::UseHierarchicalRoce(&tiling_) ||
-                    (sequence > 0 && sequence <= std::numeric_limits<uint32_t>::max()),
-                "RoCE invocation sequence exhausted; recreate SymmBuffer collectively");
+                    (sequence > 0 && sequence <= std::numeric_limits<MegaMoeSequence>::max()),
+                "RoCE invocation sequence must be a nonzero uint64");
     TORCH_CHECK(activation_clamp >= 0 && activation_clamp <= std::numeric_limits<float>::max(),
                 "invalid activation clamp");
     const bool native = UseNativePlan(native_enabled(), tiling_.sharedExpertNum, shared_fp8);
@@ -422,7 +422,7 @@ void Plan::launch(megamoe::MteLaunchArgs& args, const torch::Tensor& x, const c1
         *regular_ = tiling_;
     }
     tiling_.clampLimit = activation_clamp;
-    tiling_.hierarchicalSequence = static_cast<uint32_t>(sequence);
+    tiling_.hierarchicalSequence = static_cast<MegaMoeSequence>(sequence);
     TORCH_CHECK(stream.device_index() == x.get_device(), "Current NPU stream and prepared Plan must use the same device");
     tiling_.isPerExpertWeightTensor = routed_table.has_value();
     tiling_.sharedWeightList = shared_table.has_value();

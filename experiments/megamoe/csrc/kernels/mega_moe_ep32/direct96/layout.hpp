@@ -5,7 +5,7 @@
 
 // Host and device share the canonical by-value plan, including the Direct arena.
 using Direct96Tiling = Ep32TilingData;
-static_assert(sizeof(Direct96Tiling) == 368 && alignof(Direct96Tiling) == 8);
+static_assert(sizeof(Direct96Tiling) == 376 && alignof(Direct96Tiling) == 8);
 
 namespace MegaMoeImpl::Direct96 {
 constexpr uint32_t tokens = 96, lanes = 16, queues = 28, experts = 13, items = tokens * 6U;

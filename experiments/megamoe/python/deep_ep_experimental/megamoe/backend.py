@@ -20,11 +20,18 @@ def _two_hosts(group):
                 and hosts == [hosts[0]] * 16 + [hosts[16]] * 16)
 
 
-def select_backend(group, capacity=None, ranks_per_node=0):
+def select_backend(group, capacity=None, ranks_per_node=0, phase="decode"):
     import os
+
+    if phase not in ("decode", "prefill"):
+        raise ValueError(f"Unknown MegaMoE phase {phase!r}")
+    if phase != "decode":
+        capacity = None
 
     override = os.environ.get("DEEPEP_MEGAMOE_BACKEND", "").strip().lower()
     if override in ("urma", "mte", "ep32"):
+        if override == "ep32" and (phase != "decode" or type(capacity) is not int or capacity <= 0 or capacity > 256):
+            raise ValueError("EP32 requires a decode buffer with capacity in [1,256]")
         selected = override
         collective_check(group, "MegaMoE product selection", None, selected)
         return selected
@@ -38,7 +45,7 @@ def select_backend(group, capacity=None, ranks_per_node=0):
         product = None
     # Board 0x44 identifies the UBX product; its implementation uses URMA.
     selected = "urma" if product == 0x44 else "mte"
-    if (selected == "urma" and ranks_per_node in (0, 16) and type(capacity) is int
+    if (selected == "urma" and phase == "decode" and ranks_per_node in (0, 16) and type(capacity) is int
             and 0 < capacity <= 256 and group.size() == 32):
         selected = "ep32"
     collective_check(group, "MegaMoE product selection", None, selected)
