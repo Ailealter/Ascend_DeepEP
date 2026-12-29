@@ -181,6 +181,11 @@ std::shared_ptr<Kernel> CompiledKernel(const std::string& key, const std::string
         flags.emplace_back("-DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1");
         flags.emplace_back("-DDEEPEP_EP32_SGID=" + std::to_string(DEEPEP_EP32_SGID));
         if (wide_ids) flags.emplace_back("-DDEEPEP_EP32_INT64_IDS=1");
+        // TEMPORARY: propagate the local boundary-injection switch to the
+        // runtime device compiler. Remove this block before merge.
+        const char* seed = std::getenv("DEEPEP_EP32_SEQUENCE_TEST_SEED");
+        if (seed != nullptr && std::strcmp(seed, "1") == 0)
+            flags.emplace_back("-DDEEPEP_EP32_SEQUENCE_TEST_SEED=1");
     }
     return (urma ? urma_jit : mte_jit)->compile(key, source, options);
 }
