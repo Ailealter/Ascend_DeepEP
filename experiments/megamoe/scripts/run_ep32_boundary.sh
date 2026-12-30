@@ -2,8 +2,8 @@
 # TEMPORARY: remove before merge. Run this exact script on both EP32 nodes.
 set -euo pipefail
 
-NODE_RANK="${NODE_RANK:?set NODE_RANK to 0 on the master node or 1 on the second node}"
-MASTER_ADDR="${MASTER_ADDR:?set MASTER_ADDR to the data-network address of node rank 0}"
+NODE_RANK="${NODE_RANK:?set NODE_RANK to 0 on the first machine or 1 on the second machine}"
+MASTER_ADDR="${MASTER_ADDR:?set MASTER_ADDR to the data-network address of the first machine}"
 RUN_DIR="${RUN_DIR:?set RUN_DIR to the same shared absolute path on both nodes}"
 
 NNODES="${NNODES:-2}"
