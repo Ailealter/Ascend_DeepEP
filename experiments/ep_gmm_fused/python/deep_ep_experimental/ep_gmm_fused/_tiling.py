@@ -15,7 +15,6 @@ import json
 import random
 from collections.abc import Mapping
 
-
 ALL_TO_ALLV = "all_to_allv_grouped_mat_mul"
 GROUPED_MATMUL = "grouped_mat_mul_all_to_allv"
 TILING_FIELDS = {
@@ -49,6 +48,11 @@ MMAD_SHAPES = {
 # CATLASS Ascend950 LocalTensorBuffer allocation, smaller than physical UB.
 UB_BYTES = 248 * 1024
 WORKSPACE_BYTES = 400 * 1024 * 1024
+LARGE_EP_WORKSPACE_BYTES = 512 * 1024 * 1024
+MAX_PHYSICAL_STAGES = 4
+CONTROL_STAGES = 2
+COMPILED_WORKSPACE_STAGES = (CONTROL_STAGES, 3, MAX_PHYSICAL_STAGES)
+REVERSE_WORKSPACE_STAGES = COMPILED_WORKSPACE_STAGES
 UDMA_SCRATCH_BYTES = 256
 UINT32_MAX = (1 << 32) - 1
 INT32_MAX = (1 << 31) - 1
@@ -67,6 +71,33 @@ def _aligned(value, alignment):
     return (value + alignment - 1) // alignment * alignment
 
 
+def _grouped_stage_rows(profile, n, world_size, aic_cores):
+    if profile["stage_rows"] or aic_cores is None or world_size is None:
+        return profile["stage_rows"]
+    blocks = aic_cores * profile["comm_interval"]
+    if blocks > UINT32_MAX or blocks % world_size:
+        raise ValueError("AI-core count * comm_interval must fit uint32 and be divisible by world_size")
+    if n is None:
+        return 0
+    n_tiles = (n + profile["n0"] - 1) // profile["n0"]
+    groups = blocks // world_size // n_tiles
+    if not groups:
+        raise ValueError("comm_interval is too small to cover one full N row of tiles")
+    return groups * profile["m0"]
+
+
+def _extended_ring(operator, world_size, ranks_per_node, pipeline_chunks, workspace_bytes, _export):
+    """The multi-node aggregate kernels can address the compiled physical ring."""
+    if world_size is None or world_size <= 8:
+        return False
+    # Older replay manifests lack the node width. Native launch always rechecks it.
+    if ranks_per_node is None:
+        multi_node = workspace_bytes >= LARGE_EP_WORKSPACE_BYTES
+    else:
+        multi_node = 0 < ranks_per_node < world_size and world_size % ranks_per_node == 0
+    return multi_node and pipeline_chunks in (-1, 1, 2, 4)
+
+
 def validate_tiling(
     operator,
     tiling,
@@ -78,6 +109,9 @@ def validate_tiling(
     world_size=None,
     aic_cores=None,
     ub_bytes=UB_BYTES,
+    workspace_bytes=WORKSPACE_BYTES,
+    ranks_per_node=None,
+    pipeline_chunks=-1,
 ):
     """Validate a complete profile; return a copy in the native field order.
 
@@ -86,13 +120,14 @@ def validate_tiling(
     """
     if operator not in TILING_FIELDS:
         raise ValueError("unsupported operator: {}".format(operator))
+    _integer("workspace_bytes", workspace_bytes)
     if not isinstance(tiling, Mapping):
         raise ValueError("tiling must be a mapping")
     if operator == GROUPED_MATMUL:
         # Saved five-field overrides keep the legacy staging and worker pool,
         # independently of the shape-specific defaults selected by the host.
         tiling = dict(tiling)
-        for name, value in (("stage_rows", 0), ("workspace_stages", 2), ("self_copy_cores", 1)):
+        for name, value in (("stage_rows", 0), ("workspace_stages", CONTROL_STAGES), ("self_copy_cores", 1)):
             tiling.setdefault(name, value)
     fields = TILING_FIELDS[operator]
     missing = set(fields) - set(tiling)
@@ -118,19 +153,24 @@ def validate_tiling(
             _integer(name, value)
     if m is not None:
         _integer("m", m, 0 if operator == GROUPED_MATMUL else 1)
-    if world_size is not None and world_size > 8:
-        raise ValueError("world_size must not exceed 8")
-    if aic_cores is not None and world_size is not None and aic_cores < world_size:
-        raise ValueError("at least one AI core per rank is required")
+    if world_size is not None and world_size > 128:
+        raise ValueError("world_size must not exceed 128")
+    if aic_cores is not None and world_size is not None:
+        if result["self_copy_cores"] > max(1, aic_cores - world_size + 1):
+            raise ValueError("self_copy_cores exceeds the available AIV worker pool")
     ub_capacity = min(_integer("ub_bytes", ub_bytes), UB_BYTES)
     local_rows = result["local_copy_tile_rows"]
+    extended = _extended_ring(operator, world_size, ranks_per_node, pipeline_chunks,
+                              workspace_bytes, output_all_to_allv)
 
     if operator == ALL_TO_ALLV:
         stages = result["workspace_stages"]
-        if stages not in (2, 3) or result["m_split"] not in (1, 2, 4):
-            raise ValueError("compiled export kernels require workspace_stages 2/3 and m_split 1/2/4")
-        if not output_all_to_allv and (stages != 2 or result["m_split"] != 1):
-            raise ValueError("non-export kernels require workspace_stages=2 and m_split=1")
+        if output_all_to_allv and (stages not in COMPILED_WORKSPACE_STAGES or result["m_split"] not in (1, 2, 4)):
+            raise ValueError("compiled export kernels require workspace_stages 2/3/4 and m_split 1/2/4")
+        if not output_all_to_allv:
+            allowed = COMPILED_WORKSPACE_STAGES if extended else (CONTROL_STAGES,)
+            if stages not in allowed or result["m_split"] != 1:
+                raise ValueError(f"non-export kernels require workspace_stages in {allowed} and m_split=1")
         if not output_all_to_allv and result["export_core_count"] != 0:
             raise ValueError("export_core_count must be 0 for a non-export kernel")
         if result["stage_rows"] % result["m0"]:
@@ -148,13 +188,11 @@ def validate_tiling(
         if k is not None and world_size is not None:
             # DistRowMajor aligns BF16 staging rows to 512 bytes (256 elements).
             workspace = stages * result["stage_rows"] * world_size * _aligned(k, 256) * 2
-            if workspace > WORKSPACE_BYTES:
-                raise ValueError("tiling exceeds the 400 MiB symmetric workspace")
+            if workspace > workspace_bytes:
+                raise ValueError("tiling exceeds the symmetric workspace capacity ({} bytes)".format(workspace_bytes))
         if aic_cores is not None:
             if result["export_core_count"] > aic_cores:
                 raise ValueError("export_core_count exceeds the AI-core count")
-            if world_size is not None and world_size + result["self_copy_cores"] - 1 > aic_cores:
-                raise ValueError("self_copy_cores exceeds the available AIV worker pool")
             if n is not None and world_size is not None:
                 tasks = (result["stage_rows"] // result["m0"]) * world_size * ((n + result["n0"] - 1) // result["n0"])
                 if tasks > UINT32_MAX - aic_cores:
@@ -167,33 +205,24 @@ def validate_tiling(
             raise ValueError("local_copy_tile_rows exceeds the native commTileM range")
         stage_rows = result["stage_rows"]
         stages = result["workspace_stages"]
+        if stages == 3 and not extended:
+            # Three-stage reverse overrides retain the original GM template and
+            # its control offset even when the attached UDMA domain is larger.
+            workspace_bytes = min(workspace_bytes, WORKSPACE_BYTES)
         if stage_rows % result["m0"]:
             raise ValueError("stage_rows must be zero (derived) or divisible by m0")
-        if stages not in (2, 3):
-            raise ValueError("workspace_stages must be 2 or 3")
+        allowed = REVERSE_WORKSPACE_STAGES if extended else COMPILED_WORKSPACE_STAGES
+        if stages not in allowed:
+            raise ValueError(f"workspace_stages must be in {allowed}")
         if m is not None and m > UINT32_MAX - result["m0"] + 1:
             raise ValueError("input rows overflow the target-order tiling scheduler")
-        if aic_cores is not None and world_size is not None:
-            if world_size + result["self_copy_cores"] - 1 > aic_cores:
-                raise ValueError("self_copy_cores exceeds the available AIV worker pool")
-            if stage_rows == 0:
-                blocks = aic_cores * result["comm_interval"]
-                if blocks > UINT32_MAX:
-                    raise ValueError("AI-core count * comm_interval exceeds uint32")
-                if blocks % world_size:
-                    raise ValueError("AI-core count * comm_interval must be divisible by world_size")
-                if n is not None:
-                    n_loops = (n + result["n0"] - 1) // result["n0"]
-                    rank_tiles = blocks // world_size
-                    if rank_tiles < n_loops:
-                        raise ValueError("comm_interval is too small to cover one full N row of tiles")
-                    stage_rows = (rank_tiles // n_loops) * result["m0"]
+        stage_rows = _grouped_stage_rows(result, n, world_size, aic_cores)
         if world_size is not None and stage_rows:
             if stage_rows * world_size > UINT32_MAX:
                 raise ValueError("stage_rows * world_size exceeds uint32")
             if n is not None:
-                if stages * stage_rows * world_size * n * 2 > WORKSPACE_BYTES:
-                    raise ValueError("tiling exceeds the 400 MiB symmetric workspace")
+                if stages * stage_rows * world_size * n * 2 > workspace_bytes:
+                    raise ValueError("tiling exceeds the symmetric workspace capacity ({} bytes)".format(workspace_bytes))
                 n_loops = (n + result["n0"] - 1) // result["n0"]
                 tasks = (stage_rows // result["m0"]) * world_size * n_loops
                 if aic_cores is not None and tasks > UINT32_MAX - aic_cores:
@@ -206,14 +235,75 @@ def validate_tiling(
     return result
 
 
-def default_tiling(case):
+def _uses_aggregate_path(case):
+    # Topology selects the optimized path, independently of export and shape.
+    # Older saved search specs record the workspace but not the node layout.
+    use_jetty_queue_striping = case.get("ranks_per_node", case.get("workspace_bytes", WORKSPACE_BYTES) == LARGE_EP_WORKSPACE_BYTES)
+    return (
+        case["world_size"] > 8
+        and use_jetty_queue_striping > 0
+        and (case["operator"] == ALL_TO_ALLV
+             or (case["operator"] == GROUPED_MATMUL and case.get("pipeline_chunks", -1) != 0))
+    )
+
+
+def default_tiling(case, *, aic_cores=None):
     """Express the existing native shape-specific fallback in searchable fields."""
     operator = case["operator"]
     m, n, k = (case["shape"][axis] for axis in ("m", "n", "k"))
+    if aic_cores is not None:
+        _integer("aic_cores", aic_cores)
     business = case["world_size"] == 8 and case["expert_num"] == 256
     export = case.get("output_all_to_allv", False)
-    if operator == ALL_TO_ALLV:
+    if _uses_aggregate_path(case):
+        if (case["expert_num"] == 896 and case["world_size"] in (64, 128)
+                and m == 65536 and k == 3584 and operator == ALL_TO_ALLV):
+            if case["world_size"] == 64 and n == 3072:
+                values = [128, 256, 256, 128, 128, 4, 16, 1, 0, 1]
+            elif case["world_size"] == 64 and n == 6144:
+                values = [256, 256, 256, 64, 256, 4, 4, 1, 0, 1]
+            elif case["world_size"] == 128 and n == 3072:
+                values = [128, 256, 256, 128, 128, 2, 2, 1, 0, 1]
+            elif case["world_size"] == 128 and n == 6144:
+                values = [256, 256, 256, 32, 256, 2, 4, 1, 0, 1]
+            else:
+                values = [256, 256, 256, 64, 256, 2, 4, 1, 0, 1]
+        elif (case["expert_num"] == 896 and case["world_size"] in (64, 128)
+              and n == 3584 and operator == GROUPED_MATMUL):
+            if case["world_size"] == 64 and k == 3072:
+                values = [256, 256, 256, 1, 8, 256, 4, 1]
+            elif case["world_size"] == 64 and k == 6144:
+                values = [256, 256, 256, 1, 4, 256, 3, 1]
+            elif case["world_size"] == 128 and k == 3072:
+                values = [128, 256, 256, 1, 4, 256, 2, 1]
+            elif case["world_size"] == 128 and k == 6144:
+                # Keep the default contract at 512 MiB. The older 1 GiB
+                # winner used 512 stage rows and is intentionally not selected.
+                values = [256, 256, 256, 1, 4, 256, 2, 1]
+            else:
+                values = [256, 256, 256, 64, 256, 2, 4, 1, 0, 1]
+        else:
+            values = ([256, 256, 256, 64, 256, 2, 4, 1, 0, 1] if operator == ALL_TO_ALLV
+                      else [256, 256, 256, 1, 4, 256, 2, 1])
+        if (operator == ALL_TO_ALLV and case["world_size"] == 16 and case["expert_num"] == 288
+                and m == 65536 and k == 4096 and n in (2048, 4096)):
+            # Geometry measured with export; only export workers depend on the mode.
+            values = [256, 256, 256, 32, 512, 2, 8, 1, 16 if export else 0, 4]
+        columns = _aligned(k, 256) if operator == ALL_TO_ALLV else n
+        capacity = case.get("workspace_bytes", WORKSPACE_BYTES) // (4 * case["world_size"] * columns)
+        if capacity < values[0]:
+            values[0] = 128
+        stage_index = 4 if operator == ALL_TO_ALLV else 5
+        values[stage_index] = min(values[stage_index], capacity) // values[0] * values[0]
+        if values[stage_index] == 0:
+            raise ValueError("symmetric workspace cannot hold one M0 tile per EP rank")
+    elif operator == ALL_TO_ALLV:
         values = [128, 256, 256, 64, 1280, 2, 32, 1, 0, 1]
+        if case["world_size"] > 8:
+            capacity = case.get("workspace_bytes", WORKSPACE_BYTES) // 2 // values[5] // case["world_size"] // _aligned(k, 256)
+            values[4] = min(values[4], capacity) // values[0] * values[0]
+            if values[4] == 0:
+                raise ValueError("symmetric workspace cannot hold one M0 tile per EP rank")
         if business and m == 131072 and k == 2048:
             if n == 1024:
                 values = (
@@ -232,21 +322,58 @@ def default_tiling(case):
             and n in (6144, 3072)
         ):
             values = [256, 256, 256, 32, 2048, 2, 16, 1, 8, 4 if n == 6144 else 8]
+        elif (
+            export
+            and case["world_size"] == 4
+            and case["expert_num"] == 28
+            and m == 65536
+            and k == 3584
+            and n in (6144, 3072)
+        ):
+            values = (
+                [256, 256, 256, 64, 512, 2, 8, 1, 16, 8]
+                if n == 6144
+                else [256, 256, 256, 64, 512, 3, 8, 1, 0, 4]
+            )
     elif operator == GROUPED_MATMUL:
         values = [128, 256, 256, 10, 32, 0, 2, 1]
+        if case["world_size"] > 8:
+            values[5] = values[0]
         if business and n == 2048:
             if k == 1024:
                 values = [128, 256, 256, 10, 4, 0, 2, 1]
             elif k == 512:
                 values = [128, 256, 256, 16, 16, 0, 2, 1]
         elif case["world_size"] == 4 and case["expert_num"] == 28 and n == 3584 and k in (3072, 6144):
-            values = [256, 256, 256, 8, 8, 2048, 3 if k == 3072 else 2, 8]
+            values = [256, 256, 256, 1, 1 if k == 3072 else 16, 256, 3, 8]
+        elif case["world_size"] == 64 and case["expert_num"] == 896 and n == 3584 and k in (3072, 6144):
+            # Same performance-selected EP64 profiles as the native launcher.
+            values = [128, 256, 256, 1, 1 if k == 3072 else 16, 256, 3, 1]
+    else:
+        raise ValueError("unsupported operator: {}".format(operator))
+    if operator == GROUPED_MATMUL:
         # Native fallback caps the requested copy rows to the compiled UB size.
         capacity = (UB_BYTES - UDMA_SCRATCH_BYTES) // (4 * _aligned(n, 16))
         values[4] = min(values[4], capacity)
-    else:
-        raise ValueError("unsupported operator: {}".format(operator))
-    return dict(zip(TILING_FIELDS[operator], values))
+    profile = dict(zip(TILING_FIELDS[operator], values))
+    if aic_cores is not None:
+        world = case["world_size"]
+        profile["self_copy_cores"] = min(profile["self_copy_cores"], max(1, aic_cores - world + 1))
+        if operator == ALL_TO_ALLV:
+            profile["export_core_count"] = min(profile["export_core_count"], aic_cores)
+    if operator == GROUPED_MATMUL and aic_cores is not None and profile["stage_rows"] == 0:
+        try:
+            rows = _grouped_stage_rows(profile, n, case["world_size"], aic_cores)
+        except ValueError:
+            rows = 0
+        budget = case.get("workspace_bytes", WORKSPACE_BYTES)
+        if profile["workspace_stages"] == 3 and not _extended_ring(
+                operator, case["world_size"], case.get("ranks_per_node"),
+                case.get("pipeline_chunks", -1), budget, export):
+            budget = min(budget, WORKSPACE_BYTES)
+        if not rows or rows * n * case["world_size"] * profile["workspace_stages"] * 2 > budget:
+            profile["stage_rows"] = profile["m0"]
+    return profile
 
 
 def candidate_id(tiling):
@@ -254,17 +381,47 @@ def candidate_id(tiling):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def default_search_space(case):
+def default_search_space(case, *, aic_cores=None):
     operator = case["operator"]
     if operator not in TILING_FIELDS:
         raise ValueError("unsupported operator: {}".format(operator))
     result = {"mmad": [list(shape) for shape in MMAD_SHAPES[operator]]}
+    if _uses_aggregate_path(case):
+        columns = _aligned(case["shape"]["k"], 256) if operator == ALL_TO_ALLV else case["shape"]["n"]
+        max_rows = case.get("workspace_bytes", WORKSPACE_BYTES) // (4 * case["world_size"] * columns)
+        result.update(stage_rows=list(range(128, max_rows + 1, 128)), workspace_stages=[CONTROL_STAGES],
+                      self_copy_cores=[1, 2, 4, 8])
+        if _extended_ring(operator, case["world_size"], case.get("ranks_per_node"),
+                          case.get("pipeline_chunks", -1), case.get("workspace_bytes", WORKSPACE_BYTES),
+                          case.get("output_all_to_allv", False)):
+            stages = COMPILED_WORKSPACE_STAGES if operator == ALL_TO_ALLV else REVERSE_WORKSPACE_STAGES
+            result["workspace_stages"] = list(stages)
+        if operator == ALL_TO_ALLV:
+            result.update(
+                comm_block_m=[32, 64, 128],
+                local_copy_tile_rows=[2, 4, 8, 16],
+                m_split=[1],
+                export_core_count=[0],
+            )
+            if case.get("output_all_to_allv", False):
+                # Keep the measured export search dimensions. These describe
+                # compiled kernels and copy workers, not a different data path.
+                result.update(
+                    stage_rows=[512, 1024, 1280, 1536, 2048, 3072, 4096],
+                    workspace_stages=list(COMPILED_WORKSPACE_STAGES),
+                    local_copy_tile_rows=[8, 16, 32, 64],
+                    m_split=[1, 2, 4],
+                    export_core_count=[0, 8, 16, 24, 32],
+                )
+        else:
+            result.update(comm_interval=[1], local_copy_tile_rows=[1, 2, 4, 8])
+        return result
     if operator == ALL_TO_ALLV:
         export = case.get("output_all_to_allv", False)
         result.update(
             comm_block_m=[32, 64, 128],
             stage_rows=[512, 1024, 1280, 1536, 2048, 3072, 4096],
-            workspace_stages=[2, 3] if export else [2],
+            workspace_stages=list(COMPILED_WORKSPACE_STAGES) if export else [CONTROL_STAGES],
             local_copy_tile_rows=[8, 16, 32, 64],
             m_split=[1, 2, 4] if export else [1],
             export_core_count=[0, 8, 16, 24, 32] if export else [0],
@@ -272,7 +429,7 @@ def default_search_space(case):
         )
     else:
         # Only explicit search spaces expand the added physical dimensions.
-        baseline = default_tiling(case)
+        baseline = default_tiling(case, aic_cores=aic_cores)
         result.update(
             comm_interval=[1, 2, 4, 6, 8, 10, 12, 14, 16],
             local_copy_tile_rows=[1, 2, 4, 8, 16, 32, 64],
@@ -281,8 +438,8 @@ def default_search_space(case):
     return result
 
 
-def _space_for_case(case, space):
-    defaults = default_search_space(case)
+def _space_for_case(case, space, aic_cores):
+    defaults = default_search_space(case, aic_cores=aic_cores)
     if space is None:
         return defaults
     if not isinstance(space, Mapping):
@@ -345,9 +502,9 @@ def candidates_for_case(
     if max_candidates is not None:
         _integer("max_candidates", max_candidates)
     _integer("seed", seed, 0, (1 << 63) - 1)
-    dimensions = _space_for_case(case, space)
+    dimensions = _space_for_case(case, space, aic_cores)
     keys = list(dimensions)
-    baseline = default_tiling(case)
+    baseline = default_tiling(case, aic_cores=aic_cores)
     seen = set()
     candidates = []
 
@@ -363,6 +520,9 @@ def candidates_for_case(
                 world_size=case["world_size"],
                 aic_cores=aic_cores,
                 ub_bytes=ub_bytes,
+                workspace_bytes=case.get("workspace_bytes", WORKSPACE_BYTES),
+                ranks_per_node=case.get("ranks_per_node"),
+                pipeline_chunks=case.get("pipeline_chunks", -1),
             )
         except ValueError:
             return
@@ -371,12 +531,7 @@ def candidates_for_case(
             if aic_cores is not None:
                 effective["export_core_count"] = effective["export_core_count"] or aic_cores
         else:
-            if effective["stage_rows"] == 0 and aic_cores is not None:
-                # Only complete M groups reach the target-order schedulers.
-                n_loops = (case["shape"]["n"] + effective["n0"] - 1) // effective["n0"]
-                effective["stage_rows"] = effective["m0"] * (
-                    aic_cores * effective["comm_interval"] // case["world_size"] // n_loops
-                )
+            effective["stage_rows"] = _grouped_stage_rows(effective, case["shape"]["n"], case["world_size"], aic_cores)
             if effective["stage_rows"]:
                 effective.pop("comm_interval")  # Inactive when physical staging is known.
         identity = candidate_id(effective)

@@ -12,7 +12,15 @@
 // be checked on a CPU. No function here modifies the device synchronization.
 namespace deepep::ep_gmm_fused::TilingValidation {
 
+// Physical data slots are selected at launch from topology and capacity.
+// AllToAllV export and ordinary output share the same compiled stage range.
+inline constexpr uint32_t kMaxPhysicalStages = 4;
+inline constexpr uint32_t kControlStages = 2;
+inline constexpr uint32_t kMaxCompiledWorkspaceStages = kMaxPhysicalStages;
+
+constexpr uint32_t kMaxRanks = 128;
 constexpr uint64_t kSymmetricDataBytes = 400ULL * 1024 * 1024;
+constexpr uint64_t kLargeEpDataBytes = 512ULL * 1024 * 1024;
 // CATLASS Ascend950 LocalTensorBuffer allocates ArchTag::UB_SIZE, not the
 // physical 256 KiB. Device configuration headers assert this budget matches.
 constexpr uint64_t kCompiledUbBytes = 248ULL * 1024;
@@ -28,13 +36,46 @@ struct AllToAllV {
 struct GroupedMatMul {
     uint32_t m0, n0, k0, commInterval, localCopyTileRows;
     uint32_t stageRows{0};
-    uint32_t workspaceStages{2};
+    uint32_t workspaceStages{kControlStages};
     uint32_t selfCopyCores{1};
 };
+
+// Route summaries travel beside the tiling request. They are not tiling
+// fields and must not be encoded with a negative sentinel in the integer array.
+struct RouteHint {
+    uint32_t maxRows{0};
+    bool closed{false};
+    bool valid{false};
+};
+
+
+
 
 inline uint64_t CeilDiv(uint64_t value, uint64_t divisor)
 {
     return value / divisor + (value % divisor != 0);
+}
+
+inline uint32_t DefaultStageRows(uint32_t columns, uint32_t worldSize, uint32_t tileRows, uint32_t preferredRows,
+                                 uint32_t stages, uint64_t dataBytes = kSymmetricDataBytes)
+{
+    if (columns == 0 || worldSize == 0) {
+        return 0;
+    }
+    const uint64_t capacity = dataBytes / 2 / stages / worldSize / columns;
+    return static_cast<uint32_t>(std::min<uint64_t>(preferredRows, capacity) / tileRows * tileRows);
+}
+
+inline uint32_t MaxSelfCopyCores(uint32_t worldSize, uint32_t coreCount)
+{
+    // When ranks outnumber workers, each worker owns several peers, including
+    // the local peer on rank % coreCount. Extra self-copy workers need spare cores.
+    return coreCount > worldSize ? coreCount - worldSize + 1 : 1;
+}
+
+inline bool ValidSelfCopyCores(uint32_t worldSize, uint32_t coreCount, uint32_t selfCopyCores)
+{
+    return selfCopyCores > 0 && coreCount > 0 && selfCopyCores <= MaxSelfCopyCores(worldSize, coreCount);
 }
 
 inline uint32_t LocalCopyRowCapacity(uint32_t columns, uint64_t ubBytes)
@@ -47,6 +88,14 @@ inline uint32_t LocalCopyRowCapacity(uint32_t columns, uint64_t ubBytes)
                : static_cast<uint32_t>((capacity - kWqeScratchBytes) / (4 * alignedColumns));
 }
 
+// Zero means retain the existing k0 tile. Never shrink a valid explicit tiling
+// or borrow the remote WQE scratch to fit a wider local tile.
+inline uint32_t FullKLocalCopyColumns(uint32_t k, uint32_t k0, uint32_t rows, uint64_t ubBytes)
+{
+    return k >= k0 && k != 0 && k % 16 == 0 && rows != 0 && rows <= LocalCopyRowCapacity(k, ubBytes)
+               ? k : 0;
+}
+
 inline const char* CheckValues(const int64_t* values, size_t count, size_t expected, size_t zeroAllowed)
 {
     if (count != expected) {
@@ -57,6 +106,30 @@ inline const char* CheckValues(const int64_t* values, size_t count, size_t expec
             return "tiling values must be positive int32 (export_core_count may be zero)";
         }
     }
+    return nullptr;
+}
+
+inline const char* ParseRouteHint(const int64_t* values, size_t count, bool allowClosed, RouteHint& result)
+{
+    result = {};
+    if (count == 0) {
+        return nullptr;
+    }
+    const size_t expected = allowClosed ? 2 : 1;
+    if (count != expected || values == nullptr) {
+        return "route_hint has an invalid field count";
+    }
+    if (values[0] < 0 || static_cast<uint64_t>(values[0]) > kUintMax) {
+        return "route_hint max_rows does not fit uint32";
+    }
+    result.maxRows = static_cast<uint32_t>(values[0]);
+    if (allowClosed) {
+        if (values[1] != 0 && values[1] != 1) {
+            return "route_hint closed must be 0 or 1";
+        }
+        result.closed = values[1] != 0;
+    }
+    result.valid = true;
     return nullptr;
 }
 
@@ -81,14 +154,14 @@ inline const char* ParseAllToAllV(const int64_t* values, size_t count, bool expo
     if (result.stageRows % result.m0 != 0) {
         return "stage_rows must be divisible by M0";
     }
-    if (result.workspaceStages != 2 && result.workspaceStages != 3) {
-        return "workspace_stages must be 2 or 3";
+    if (result.workspaceStages < 2 || result.workspaceStages > kMaxCompiledWorkspaceStages) {
+        return "workspace_stages outside the compiled AllToAllV range";
     }
     if (result.mSplit != 1 && result.mSplit != 2 && result.mSplit != 4) {
         return "m_split must be 1, 2 or 4";
     }
-    if (!exportOutput && (result.workspaceStages != 2 || result.mSplit != 1 || result.exportCoreCount != 0)) {
-        return "non-export tiling requires workspace_stages=2, m_split=1, export_core_count=0";
+    if (!exportOutput && (result.mSplit != 1 || result.exportCoreCount != 0)) {
+        return "non-export tiling requires m_split=1, export_core_count=0";
     }
     return nullptr;
 }
@@ -117,16 +190,16 @@ inline const char* ParseGroupedMatMul(const int64_t* values, size_t count, Group
     if (result.stageRows % result.m0 != 0) {
         return "stage_rows must be zero (derived) or divisible by M0";
     }
-    if (result.workspaceStages != 2 && result.workspaceStages != 3) {
-        return "workspace_stages must be 2 or 3";
+    if (result.workspaceStages < 2 || result.workspaceStages > kMaxPhysicalStages) {
+        return "workspace_stages outside the compiled GroupedMatMul range";
     }
     return nullptr;
 }
 
 inline const char* CheckHardware(uint32_t worldSize, uint32_t coreCount, uint64_t ubBytes)
 {
-    if (worldSize == 0 || worldSize > 8 || coreCount < worldSize) {
-        return "tiling requires world_size in [1, 8] and at least one AI core per rank";
+    if (worldSize == 0 || worldSize > kMaxRanks || coreCount == 0) {
+        return "tiling requires world_size in [1, 128] and a positive AI-core count";
     }
     if (ubBytes <= kWqeScratchBytes) {
         return "failed to query a usable device UB capacity";
@@ -135,12 +208,12 @@ inline const char* CheckHardware(uint32_t worldSize, uint32_t coreCount, uint64_
 }
 
 inline const char* ValidateAllToAllV(const AllToAllV& tiling, uint32_t m, uint32_t k, uint32_t worldSize,
-                                     uint32_t coreCount, uint64_t ubBytes)
+                                     uint32_t coreCount, uint64_t ubBytes, uint64_t dataBytes = kSymmetricDataBytes)
 {
     if (const char* error = CheckHardware(worldSize, coreCount, ubBytes)) {
         return error;
     }
-    if (tiling.exportCoreCount > coreCount || static_cast<uint64_t>(worldSize) + tiling.selfCopyCores - 1 > coreCount) {
+    if (tiling.exportCoreCount > coreCount || !ValidSelfCopyCores(worldSize, coreCount, tiling.selfCopyCores)) {
         return "tiling worker count exceeds the available AI cores";
     }
     // Export and communication run on different AIV subcores. Each uses two
@@ -152,11 +225,13 @@ inline const char* ValidateAllToAllV(const AllToAllV& tiling, uint32_t m, uint32
     const uint64_t stageElements = static_cast<uint64_t>(tiling.stageRows) * worldSize;
     // DistRowMajor aligns BF16 staging rows to 512 bytes (256 elements).
     const uint64_t alignedK = CeilDiv(k, 256) * 256;
-    if (k == 0 || stageElements > kSymmetricDataBytes / 2 / tiling.workspaceStages / alignedK) {
+    if (k == 0 || stageElements > dataBytes / 2 / tiling.workspaceStages / alignedK) {
         return "tiling exceeds the symmetric workspace capacity";
     }
     const uint64_t blockCount = CeilDiv(tiling.stageRows, tiling.commBlockM);
-    const uint64_t roundCount = CeilDiv(m, tiling.stageRows);
+    // A short first window can add at most one round. Use a conservative
+    // bound here for both export and non-export; physical slot capacity is unchanged.
+    const uint64_t roundCount = CeilDiv(m, tiling.stageRows) + 1;
     if (m == 0 || m > kUintMax - tiling.stageRows + 1 || blockCount * worldSize > kIntMax ||
         roundCount > kIntMax / (blockCount * worldSize)) {
         return "tiling communication schedule exceeds the int32 completion counter";
@@ -164,8 +239,27 @@ inline const char* ValidateAllToAllV(const AllToAllV& tiling, uint32_t m, uint32
     return nullptr;
 }
 
+inline const char* ResolveGroupedStageRows(const GroupedMatMul& tiling, uint32_t n, uint32_t worldSize,
+                                           uint32_t coreCount, uint64_t& stageRows)
+{
+    stageRows = tiling.stageRows;
+    if (stageRows != 0) {
+        return nullptr;
+    }
+    const uint64_t blocks = static_cast<uint64_t>(coreCount) * tiling.commInterval;
+    if (worldSize == 0 || blocks > kUintMax || blocks % worldSize != 0) {
+        return "AI-core count * comm_interval must fit uint32 and be divisible by world_size";
+    }
+    const uint64_t nLoops = tiling.n0 == 0 ? 0 : CeilDiv(n, tiling.n0);
+    if (nLoops == 0 || blocks / worldSize < nLoops) {
+        return "tiling requires AI-core count * comm_interval / world_size >= ceil(N / N0)";
+    }
+    stageRows = (blocks / worldSize / nLoops) * tiling.m0;
+    return nullptr;
+}
+
 inline const char* ValidateGroupedMatMul(const GroupedMatMul& tiling, uint32_t n, uint32_t worldSize,
-                                         uint32_t coreCount, uint64_t ubBytes)
+                                         uint32_t coreCount, uint64_t ubBytes, uint64_t dataBytes = kSymmetricDataBytes)
 {
     if (const char* error = CheckHardware(worldSize, coreCount, ubBytes)) {
         return error;
@@ -174,25 +268,19 @@ inline const char* ValidateGroupedMatMul(const GroupedMatMul& tiling, uint32_t n
     if (nLoops == 0 || n > kUintMax - tiling.n0 + 1) {
         return "N must be positive and its tile ceiling must fit uint32";
     }
-    if (tiling.selfCopyCores == 0 || static_cast<uint64_t>(worldSize) + tiling.selfCopyCores - 1 > coreCount) {
+    if (!ValidSelfCopyCores(worldSize, coreCount, tiling.selfCopyCores)) {
         return "self_copy_cores exceeds the available AIV worker pool";
     }
-    if (tiling.stageRows % tiling.m0 != 0 || (tiling.workspaceStages != 2 && tiling.workspaceStages != 3)) {
+    if (tiling.stageRows % tiling.m0 != 0 || tiling.workspaceStages < 2 ||
+        tiling.workspaceStages > kMaxPhysicalStages) {
         return "invalid GroupedMatMul physical staging profile";
     }
-    uint64_t stageRows = tiling.stageRows;
-    if (stageRows == 0) {
-        const uint64_t blocks = static_cast<uint64_t>(coreCount) * tiling.commInterval;
-        if (blocks > kUintMax || blocks % worldSize != 0) {
-            return "AI-core count * comm_interval must fit uint32 and be divisible by world_size";
-        }
-        if (blocks / worldSize < nLoops) {
-            return "tiling requires AI-core count * comm_interval / world_size >= ceil(N / N0)";
-        }
-        stageRows = (blocks / worldSize / nLoops) * tiling.m0;
+    uint64_t stageRows = 0;
+    if (const char* error = ResolveGroupedStageRows(tiling, n, worldSize, coreCount, stageRows)) {
+        return error;
     }
     if (stageRows > kUintMax / worldSize ||
-        stageRows > kSymmetricDataBytes / 2 / tiling.workspaceStages / worldSize / n) {
+        stageRows > dataBytes / 2 / tiling.workspaceStages / worldSize / n) {
         return "tiling exceeds the target-order symmetric workspace capacity";
     }
     if ((stageRows / tiling.m0) * worldSize * nLoops > kUintMax - coreCount) {

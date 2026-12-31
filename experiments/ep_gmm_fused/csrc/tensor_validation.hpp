@@ -25,15 +25,20 @@ inline void CheckNoOverlap(const at::Tensor& output, const at::Tensor& input, co
 
 inline at::Tensor GroupedMatMulAllToAllVUdmaMeta(const at::Tensor& x, const at::Tensor& weight, const at::Tensor&,
                                                  const at::Tensor&, int64_t epSize, int64_t expertNum,
-                                                 at::IntArrayRef tiling)
+                            at::IntArrayRef tiling, at::IntArrayRef routeHint = {})
 {
     if (!tiling.empty()) {
         TilingValidation::GroupedMatMul parsed{};
         const char* error = TilingValidation::ParseGroupedMatMul(tiling.data(), tiling.size(), parsed);
         TORCH_CHECK(error == nullptr, "invalid GroupedMatMul tiling: ", error);
     }
+    TilingValidation::RouteHint parsedHint{};
+    const char* hintError = TilingValidation::ParseRouteHint(
+        routeHint.data(), routeHint.size(), false, parsedHint);
+    TORCH_CHECK(hintError == nullptr, "invalid reverse route hint: ", hintError);
     TORCH_CHECK(x.dim() == 2 && weight.dim() == 3, "expected x[m,k] and weight[e,k,n]");
-    TORCH_CHECK(epSize > 0 && expertNum > 0 && expertNum % epSize == 0, "invalid expert topology");
+    TORCH_CHECK(epSize > 0 && epSize <= TilingValidation::kMaxRanks && expertNum > 0 && expertNum % epSize == 0,
+                "invalid expert topology: ep_size must be in [1, 128] and divide expert_num");
     TORCH_CHECK(false,
                 "gmm_alltoallv has a route-dependent output shape; Meta/FakeTensor and torch.compile "
                 "require out= with shape [sum(local_tokens_per_expert), n]");
@@ -41,15 +46,21 @@ inline at::Tensor GroupedMatMulAllToAllVUdmaMeta(const at::Tensor& x, const at::
 
 inline at::Tensor GroupedMatMulAllToAllVUdmaOutMeta(const at::Tensor& x, const at::Tensor& weight, const at::Tensor&,
                                                     const at::Tensor&, int64_t epSize, int64_t expertNum,
-                                                    const at::Tensor& output, at::IntArrayRef tiling)
+                                                    const at::Tensor& output, at::IntArrayRef tiling,
+                                                    at::IntArrayRef routeHint = {})
 {
     if (!tiling.empty()) {
         TilingValidation::GroupedMatMul parsed{};
         const char* error = TilingValidation::ParseGroupedMatMul(tiling.data(), tiling.size(), parsed);
         TORCH_CHECK(error == nullptr, "invalid GroupedMatMul tiling: ", error);
     }
+    TilingValidation::RouteHint parsedHint{};
+    const char* hintError = TilingValidation::ParseRouteHint(
+        routeHint.data(), routeHint.size(), false, parsedHint);
+    TORCH_CHECK(hintError == nullptr, "invalid reverse route hint: ", hintError);
     TORCH_CHECK(x.dim() == 2 && weight.dim() == 3, "expected x[m,k] and weight[e,k,n]");
-    TORCH_CHECK(epSize > 0 && expertNum > 0 && expertNum % epSize == 0, "invalid expert topology");
+    TORCH_CHECK(epSize > 0 && epSize <= TilingValidation::kMaxRanks && expertNum > 0 && expertNum % epSize == 0,
+                "invalid expert topology: ep_size must be in [1, 128] and divide expert_num");
     TORCH_CHECK(output.dim() == 2 && output.size(1) == weight.size(2), "invalid out shape");
     return output;
 }

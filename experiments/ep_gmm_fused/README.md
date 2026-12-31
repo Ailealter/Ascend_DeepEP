@@ -5,6 +5,12 @@ Modified by Joyce_An 2026
 
 # EpGmmFused Beta
 
+## G63 performance snapshot
+
+This branch builds the G55 forward and G54 reverse combination used by the G63 performance snapshot. It is a performance snapshot branch while the generic decoupling work continues.
+
+The measured scope covers EP64 with balanced routing on the Ascend950 setup used for the snapshot. EP128, non-balanced routing, and workspace wraparound still require device validation. Keep the existing fallback path available when the route metadata or residency conditions are not satisfied.
+
 Ascend950 上的两个 BF16 通算融合算子：`alltoallv_gmm`（AllToAllV → GMM）和
 `gmm_alltoallv`（GMM → AllToAllV）。
 
@@ -22,7 +28,8 @@ ep_gmm_fused/
 ```
 
 SHMEM 的初始化、内部对称工作区和销毁复用根 `csrc/runtime/session.hpp/.cpp` 的可选 UDMA 入口。
-本模块借用固定 `400 MiB + 4 KiB` 工作区，负责算子布局和实际执行流同步。产品包不依赖测试目录。
+本模块使用 `400 MiB + 4 KiB` 工作区，多机聚合域使用 `512 MiB + 4 KiB`，负责算子布局和实际执行流同步。
+产品包不依赖测试目录。
 
 ## 构建
 
@@ -85,7 +92,7 @@ SHMEM 沿用主线 [dependencies.lock.json](../../dependencies.lock.json) 固定
 原生实验只支持 wheel 安装，不支持 editable/inplace；关闭本模块时不施加此限制。工具链变更后使用新 build 目录。
 加载时使用主线 `deep_ep._native` 核对实际 SHMEM 库身份。两个扩展可在同一进程加载，
 但 MTE 和 UDMA 共享单进程 owner，必须先显式销毁前一个通信域，才能创建下一个。
-主线 MTE/MTE+UDMA 入口与 EP_GMM_FUSED UDMA 工厂共用 `Session`，分别保留各自的 bootstrap、QP 和工作区配置。
+主线 MTE/MTE+UDMA 入口与 EP_GMM_FUSED UDMA 工厂共用 `Session`，分别保留各自的 bootstrap、Jetty 发送队列和工作区配置。
 
 ### 构建安装验证
 
@@ -99,6 +106,53 @@ CPU 构建回归位于 `tests/runtime/test_ep_gmm_fused_build.py`，由根目录
 它覆盖元数据位置及模块启用/关闭时的打包行为，不替代真实 Bisheng 编译和设备验收。
 
 ## 初始化和调用
+
+同一 EP 组使用同型号 NPU。两个算子按本卡实际的 AIC 数分配 GEMM 和通信任务。
+例如，EP128 的 32 核卡按 32 核启动，36 核卡按 36 核启动。
+
+EP 大于 8 时，`torchrun` 的完整 WORLD 组会按每台机器连续分配的 rank 识别多机拓扑并启用 Jetty 内的双发送队列分条路径。
+这里的 `qp_*` 是 SHMEM UDMA 封装层的函数和队列索引命名，底层 URMA 资源按 Jetty 组织，
+不把它解释成 URMA 硬件 QP。
+包括 EP16、EP32、EP64 和 EP128。EP8 及以下的调用、导出、显式 tiling 与调优空间保持原有行为。
+启动器需要正确提供 torchrun 的本机和全局 rank 信息。运行时不提供手动指定每个节点 rank 数的入口。
+启用后每个 rank 的对称工作区包含 512 MiB 数据和 4 KiB 控制区。
+正向路径（包括 `output_all_to_allv=True`）按专家聚合来自不同 rank 的行，
+跨机连续行通过同一 Jetty 体系内的两条发送队列按 3:1 PUT。导出与聚合计算只读同一 staging 布局；
+导出完成的 AIV 汇合和计算完成的 AIC credit 共同保护缓冲槽复用。
+反向默认使用双阶段聚合流水，跨机 GET 同样按 3:1 分段。路径选择不限定 M/K/N 或具体专家数；
+数据类型、专家容量、对称工作区、UB 和编译 tile 等必要约束仍由原有校验负责。
+多节点会根据运行时拓扑自动选择反向聚合流水。需要做受控对照时，通过
+`UdmaConfig.pipeline_chunks` 传入受支持的运行时值，避免使用进程级环境开关改变协议。
+每个 peer 的两条队列均完成后，内核才发布完成通知。
+正反向都按整行切分，不能被 4 整除的余数归第一条发送队列。同机 peer 沿用原传输路径。
+
+### 多机默认 tiling
+
+EP>8 在已识别的多机拓扑上统一使用聚合/Jetty 队列分条路径；是否导出、M/K/N 和专家数都不是优化路径开关。
+命中下表的 shape 使用内置 profile，其他 shape 使用通用聚合 profile，并按工作区容量调整 staging。
+`output_all_to_allv` 只控制是否返回分发结果及相应的导出 worker；普通输出和导出都使用同一组
+2/3/4 槽编译范围，M-split 在聚合后的专家任务网格上生效。显式 `tiling=` 仍可覆盖默认参数。
+
+EP16、288 个专家的 GLM 用例采用以下 2026-12-02 Event 调优结果；四项均为
+M=65536、M0/N0/K0=256/256/256、workspace_stages=2。
+
+| 算子 | K | N | stage_rows | local_copy_tile_rows | self_copy_cores | 通信参数 | 实测 MFU |
+|---|---:|---:|---:|---:|---:|---|---:|
+| alltoallv_gmm | 4096 | 2048 | 512 | 8 | 4 | comm_block_m=32 | 78.846% |
+| alltoallv_gmm | 4096 | 4096 | 512 | 8 | 4 | comm_block_m=32 | 85.922% |
+| gmm_alltoallv | 2048 | 4096 | 256 | 4 | 1 | comm_interval=1 | 84.603% |
+| gmm_alltoallv | 4096 | 4096 | 256 | 4 | 1 | comm_interval=1 | 89.245% |
+
+正向实测启用导出，`export_core_count=16`、`m_split=1`；不导出时复用同一几何参数并设
+`export_core_count=0`，该模式的性能尚未单独复测。反向两项沿用通用聚合 profile。
+测量采用 BF16、每来源旋转余数的均衡路由，各 rank 收发均为 65536 行；取每轮最慢 rank 的
+NPU Event 时间、5 轮中位数，峰值 432 TFLOPS/rank。完整 BF16 数值验收仍待执行。
+此前 G=7/14、正向 K3584/N3072或6144、
+反向 K3072或6144/N3584 的八个用例也使用该通用路径，不需要单独打开 shape 开关。
+
+新增 shape 可直接使用通用 profile 或传入 `tiling=`。要固化新的测量结果，在对应 Host 的
+`SelectTiling` 增加命名 profile，并同步 Python `_tiling.py`，无需更改运行时入口。
+反向的输入行数随路由和 rank 改变，不可用它选择影响全组通信的 tiling。
 
 安装包含 EP_GMM_FUSED 的 wheel 后，准备按全局专家排列的 BF16 输入、每卡专家权重和路由计数。
 以下片段在 EP4 域内依次调用两个算子，每卡 2 个专家；返回结果保持源 rank 的专家分组顺序，
@@ -171,7 +225,7 @@ destroy_udma_group()
 
 两方向均支持 `128×256×256`、`256×128×256`、`256×256×256` MMAD 分块。
 `gmm_alltoallv` 的 `tiling=` 新增 `stage_rows`、`workspace_stages`、`self_copy_cores`：
-分别指定每 rank 每缓冲的 staging 行容量、2/3 级缓冲及本地拷贝 worker 数。
+分别指定每 rank 每缓冲的 staging 行容量、2/3/4 级缓冲及本地拷贝 worker 数。
 `stage_rows=0` 时继续由核数、`comm_interval`、EP 和 N 推导容量。
 旧五字段配置仍有效，新增字段默认 `0/2/1`，不会继承新 shape 的三缓冲或并行拷贝设置。
 使用扩展字段须重新编译安装 wheel；原有 248 KiB UB、对齐工作区、内存重叠和动态输出检查继续生效。

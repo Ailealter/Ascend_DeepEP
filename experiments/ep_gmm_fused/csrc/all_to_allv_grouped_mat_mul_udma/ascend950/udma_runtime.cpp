@@ -3,6 +3,7 @@
 
 #include "udma_runtime.hpp"
 
+#include "../../tiling_validation.hpp"
 #include "shmem.h"
 
 #include <ATen/ATen.h>
@@ -14,11 +15,12 @@ UdmaRuntime& UdmaRuntime::Instance()
     return runtime;
 }
 
-void UdmaRuntime::Attach(int32_t rank, int32_t worldSize, uintptr_t workspace, uint64_t workspaceBytes)
+void UdmaRuntime::Attach(int32_t rank, int32_t worldSize, uintptr_t workspace, uint64_t workspaceBytes,
+                         uint32_t ranksPerNode, int32_t pipelineChunks)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     TORCH_CHECK(rank >= 0 && rank < worldSize, "invalid UDMA rank ", rank, " for world size ", worldSize);
-    TORCH_CHECK(worldSize > 0 && worldSize <= 8, "UDMA world size must be in [1, 8]");
+    TORCH_CHECK(worldSize > 0 && worldSize <= TilingValidation::kMaxRanks, "UDMA world size must be in [1, 128]");
     TORCH_CHECK(!initialized_, "UDMA workspace is already attached");
     TORCH_CHECK(workspace != 0 && workspaceBytes >= kKernelWorkspaceBytes, "invalid public runtime workspace");
 
@@ -29,6 +31,9 @@ void UdmaRuntime::Attach(int32_t rank, int32_t worldSize, uintptr_t workspace, u
 
     rank_ = rank;
     worldSize_ = worldSize;
+    ranksPerNode_ = ranksPerNode;
+    pipelineChunks_ = pipelineChunks;
+    symmetricDataBytes_ = workspaceBytes - 4096;
     device_ = device;
     initialized_ = true;
 }
@@ -69,6 +74,9 @@ void UdmaRuntime::Detach(aclrtStream stream)
     initialized_ = false;
     rank_ = -1;
     worldSize_ = 0;
+    ranksPerNode_ = 0;
+    pipelineChunks_ = -1;
+    symmetricDataBytes_ = 0;
     workspace_ = nullptr;
     lastStream_ = nullptr;
     fftsAddress_ = 0;

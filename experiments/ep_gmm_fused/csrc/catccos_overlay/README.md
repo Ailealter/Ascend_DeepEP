@@ -35,8 +35,8 @@ The implementation handles dynamic output extents, publishes UDMA completion
 after queue quiet, and guards workspace-loop subtraction.
 
 Both directions instantiate `128x256x256`,
-`256x128x256` and `256x256x256`; the inverse supports two or three workspace
-stages, explicit stage-row capacity and configurable self-copy workers.
+`256x128x256` and `256x256x256`; the UDMA grouped kernels support two to four
+workspace stages, explicit stage-row capacity and configurable self-copy workers.
 Each remote peer retains one completion owner. Only the primary self worker
 publishes receive completion; all self workers finish their MTE block loops
 and join the AIV barrier before workspace reuse. Peer-scoped UDMA completion

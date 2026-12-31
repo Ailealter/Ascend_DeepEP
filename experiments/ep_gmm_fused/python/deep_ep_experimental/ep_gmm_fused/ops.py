@@ -15,7 +15,8 @@ from ._tiling import TILING_FIELDS, validate_tiling
 RouteInput = Union[torch.Tensor, Sequence[int]]
 
 
-def _tiling_arguments(operator, tiling, x, weight, ep_size, output_all_to_allv=False):
+def _tiling_arguments(operator, tiling, x, weight, ep_size, workspace_bytes, output_all_to_allv=False,
+                      *, ranks_per_node=None, pipeline_chunks=-1):
     if tiling is None:
         return {}
     profile = validate_tiling(
@@ -26,6 +27,9 @@ def _tiling_arguments(operator, tiling, x, weight, ep_size, output_all_to_allv=F
         n=weight.shape[2],
         k=x.shape[1],
         world_size=ep_size,
+        workspace_bytes=workspace_bytes,
+        ranks_per_node=ranks_per_node,
+        pipeline_chunks=pipeline_chunks,
     )
     return {"tiling": [profile[name] for name in TILING_FIELDS[operator]]}
 
@@ -90,6 +94,58 @@ def _normalize_route(
     if route.numel() != expected_elements:
         raise ValueError("{} must contain {} elements".format(name, expected_elements))
     return route, None
+
+
+def _route_hint_arguments(values):
+    """Build the private route-hint argument without changing the public API.
+
+    Forward uses ``[max_rows, closed]`` while reverse only needs
+    ``[max_rows]``.  The list is appended at the native torch-op boundary,
+    so existing Python callers keep the same signature.
+    """
+    if values is None:
+        return {}
+    values = tuple(int(value) for value in values)
+    if len(values) not in (1, 2):
+        raise ValueError("route hint must contain max_rows and optionally closed")
+    return {"route_hint": list(values)}
+
+
+def _route_values_for_summary(route, host_values):
+    """Read the existing route-count input for the internal policy only.
+
+    Callers never provide a second summary tensor. Host routes are already
+    available without synchronization. For an NPU route tensor, the operator
+    entry point takes one small snapshot so it can select the resident plan.
+    Compilation/fake tensors and unavailable transfers simply use fallback.
+    """
+    if host_values is not None:
+        return host_values
+    if not torch.is_tensor(route) or route.device.type in ("meta", "cpu"):
+        return None
+    try:
+        return route.detach().cpu().reshape(-1).tolist()
+    except (RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _derive_forward_route_summary(route, host_values, total_rows, ep_size, expert_num):
+    """Return the G63 ActiveRows summary from the existing route counts."""
+    values = _route_values_for_summary(route, host_values)
+    if values is None or ep_size <= 8 or expert_num % ep_size:
+        return None
+    segments = ep_size * (expert_num // ep_size)
+    if len(values) != segments or not values or sum(values) != total_rows:
+        return None
+    base, residue = divmod(int(total_rows), segments)
+    closed = all(value == base + int(index < residue) for index, value in enumerate(values))
+    return (max(values), closed)
+
+
+def _derive_reverse_route_max_rows(route, host_values, total_rows, ep_size, expert_num):
+    """Return the reverse row bound from the existing route counts."""
+    summary = _derive_forward_route_summary(route, host_values, total_rows, ep_size, expert_num)
+    return None if summary is None else summary[0]
 
 
 def _normalize_received_rows(
@@ -219,20 +275,16 @@ def alltoallv_gmm(
     ``tiling`` overrides the built-in shape profile with a measured search
     result. Every rank must pass the same configuration for this collective.
     Load it once with :func:`load_tiling_config` outside the hot loop.
+    Route summaries for the large-EP resident path are derived internally from
+    the existing route-count inputs. NPU route tensors use one small internal
+    snapshot for policy selection. If that snapshot is unavailable, the native
+    operator selects its safe generic path. No route-builder field is required.
     """
     config = get_udma_config()
     if ep_size != config.world_size:
         raise ValueError("TP=1 requires ep_size == UDMA world_size")
     if expert_num <= 0 or expert_num % ep_size:
         raise ValueError("expert_num must be positive and divisible by ep_size")
-    tiling_arguments = _tiling_arguments(
-        "all_to_allv_grouped_mat_mul",
-        tiling,
-        x,
-        weight,
-        ep_size,
-        output_all_to_allv,
-    )
     local_tokens_per_expert, local_host_values = _normalize_route(
         local_tokens_per_expert,
         "local_tokens_per_expert",
@@ -247,6 +299,21 @@ def alltoallv_gmm(
     )
     if local_host_values is not None and sum(local_host_values) != x.shape[0]:
         raise ValueError("sum(local_tokens_per_expert) must equal x.shape[0]")
+    tiling_arguments = _tiling_arguments(
+        "all_to_allv_grouped_mat_mul",
+        tiling,
+        x,
+        weight,
+        ep_size,
+        config.workspace_data_bytes,
+        output_all_to_allv,
+        ranks_per_node=config.ranks_per_node,
+        pipeline_chunks=config.pipeline_chunks,
+    )
+    route_summary = _derive_forward_route_summary(
+        global_tokens_per_local_expert, global_host_values, x.shape[0], ep_size, expert_num
+    )
+    tiling_arguments.update(_route_hint_arguments(route_summary))
     received_rows = _normalize_received_rows(
         received_rows,
         global_tokens_per_local_expert,
@@ -275,7 +342,7 @@ def alltoallv_gmm(
         raise ValueError("all_to_allv_out must have shape [sum(global_tokens_per_local_expert), x.shape[1]]")
     route_metadata = (
         _build_route_metadata(global_host_values, ep_size, expert_num, x.device)
-        if global_host_values is not None
+        if global_host_values is not None and ep_size <= _MOE_ROUTE_MAX_RANKS
         else None
     )
     if out is None:
@@ -317,19 +384,15 @@ def gmm_alltoallv(
     ``[sum(local_tokens_per_expert), weight.shape[2]]``; that row count cannot
     be inferred from the input shape under imbalanced routing.
     All ranks in the collective must use the same configuration.
+    The reverse large-EP row bound is derived internally from the existing route
+    counts. If an internal snapshot is unavailable, the native operator keeps
+    its safe residency fallback. Callers never pass a route summary.
     """
     config = get_udma_config()
     if ep_size != config.world_size:
         raise ValueError("TP=1 requires ep_size == UDMA world_size")
     if expert_num <= 0 or expert_num % ep_size:
         raise ValueError("expert_num must be positive and divisible by ep_size")
-    tiling_arguments = _tiling_arguments(
-        "grouped_mat_mul_all_to_allv",
-        tiling,
-        x,
-        weight,
-        ep_size,
-    )
     local_tokens_per_expert, local_host_values = _normalize_route(
         local_tokens_per_expert,
         "local_tokens_per_expert",
@@ -344,6 +407,22 @@ def gmm_alltoallv(
     )
     if global_host_values is not None and sum(global_host_values) != x.shape[0]:
         raise ValueError("sum(global_tokens_per_local_expert) must equal x.shape[0]")
+    tiling_arguments = _tiling_arguments(
+        "grouped_mat_mul_all_to_allv",
+        tiling,
+        x,
+        weight,
+        ep_size,
+        config.workspace_data_bytes,
+        ranks_per_node=config.ranks_per_node,
+        pipeline_chunks=config.pipeline_chunks,
+    )
+    route_max_rows = _derive_reverse_route_max_rows(
+        global_tokens_per_local_expert, global_host_values, x.shape[0], ep_size, expert_num
+    )
+    tiling_arguments.update(
+        _route_hint_arguments(None if route_max_rows is None else (route_max_rows,))
+    )
     if local_host_values is not None:
         output_rows = sum(local_host_values)
         expected_output_shape = (output_rows, weight.shape[2])

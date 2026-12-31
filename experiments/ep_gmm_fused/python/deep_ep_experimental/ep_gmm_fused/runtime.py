@@ -9,13 +9,15 @@ import hashlib
 import importlib
 import json
 import threading
+from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterator, Optional
 
 import torch
 
 from deep_ep._native import require_native
+from ._tiling import LARGE_EP_WORKSPACE_BYTES, WORKSPACE_BYTES
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,9 @@ class UdmaConfig:
     device: str
     mode: str = "default"
     members: tuple = ()
+    ranks_per_node: int = 0
+    workspace_data_bytes: int = WORKSPACE_BYTES
+    pipeline_chunks: int = -1
 
 
 _config: Optional[UdmaConfig] = None
@@ -37,7 +42,7 @@ _leases = 0
 _context_owned = False
 _session = None
 _closing = False
-_WORKSPACE_BYTES = 400 * 1024 * 1024 + 4096
+_CONTROL_BYTES = 4096
 
 
 def _env_int(name: str, default: Optional[int] = None) -> int:
@@ -63,6 +68,42 @@ def _resolve_master_addr(host: str) -> str:
             ) from error
 
 
+def _node_width(group_rank, group_world_size, members, global_rank, global_world_size):
+    """Infer ranks per physical node for the current communication group.
+
+    ``group_rank`` and ``group_world_size`` describe the UDMA communication
+    group.  ``members`` contains global ranks when a subgroup is supplied.
+    The physical node mapping still comes from the standard torchrun layout.
+    """
+    if group_world_size <= 8:
+        return 0
+    if global_rank < 0 or global_world_size <= 0:
+        return 0
+    try:
+        physical_width = int(os.environ["LOCAL_WORLD_SIZE"])
+        if (physical_width <= 0 or global_world_size != int(os.environ["WORLD_SIZE"])
+                or global_rank != int(os.environ["RANK"])
+                or int(os.environ["LOCAL_RANK"]) != global_rank % physical_width
+                or int(os.environ["GROUP_RANK"]) != global_rank // physical_width):
+            return 0
+    except (KeyError, ValueError):
+        return 0
+
+    group_members = tuple(members) if members else tuple(range(global_world_size))
+    if (len(group_members) != group_world_size or len(set(group_members)) != group_world_size
+            or group_rank < 0 or group_rank >= len(group_members) or global_rank not in group_members):
+        return 0
+    if not all(0 <= member < global_world_size for member in group_members):
+        return 0
+    if group_members[group_rank] != global_rank:
+        return 0
+
+    counts = Counter(member // physical_width for member in group_members)
+    if not counts or len(set(counts.values())) != 1:
+        return 0
+    return next(iter(counts.values()))
+
+
 def _control_device(group, device):
     backend = str(torch.distributed.get_backend(group)).lower()
     if backend == "hccl":
@@ -74,7 +115,8 @@ def _control_device(group, device):
 
 def _agree(group, device, config, valid, uid_size):
     """Fixed-size exchange also detects partial/reconfigured initialization."""
-    common = (config.world_size, config.heap_size, config.members, config.mode, uid_size)
+    common = (config.world_size, config.heap_size, config.members, config.mode, uid_size,
+              config.ranks_per_node, config.workspace_data_bytes, config.pipeline_chunks)
     digest = hashlib.sha256(json.dumps(common).encode()).digest()
     payload = torch.tensor([int(valid), int(_config is not None), *digest], dtype=torch.uint8, device=device)
     peers = [torch.empty_like(payload) for _ in range(config.world_size)]
@@ -85,7 +127,8 @@ def _agree(group, device, config, valid, uid_size):
 
 
 def init_udma_group(
-    *, group=None, rank=None, world_size=None, local_rank=None, init_method=None, heap_size=1 << 30
+    *, group=None, rank=None, world_size=None, local_rank=None, init_method=None, heap_size=1 << 30,
+    pipeline_chunks=-1
 ) -> UdmaConfig:
     """Initialize one process-local UDMA domain, collectively across its EP ranks.
 
@@ -95,6 +138,8 @@ def init_udma_group(
     A process can own one domain. Calls on all members must have the same order.
     Initialize, invoke operators and destroy in order on the same host thread.
     Existing external SHMEM instances cannot be implicitly adopted.
+    ``pipeline_chunks`` accepts ``-1`` for topology policy or ``0, 1, 2, 4``
+    for an explicit collective comparison.
     """
     global _anchor, _config, _group_ref, _session, _closing
     with _lock:
@@ -109,7 +154,8 @@ def init_udma_group(
             if not dist.is_initialized():
                 raise RuntimeError("initialize torch.distributed before using group")
             rank, world_size = dist.get_rank(group), dist.get_world_size(group)
-            if rank < 0:
+            global_rank, global_world_size = dist.get_rank(), dist.get_world_size()
+            if rank < 0 or global_rank < 0:
                 raise ValueError("this process is not a member of group")
             members = tuple(dist.get_process_group_ranks(group))
             local_rank = torch_npu.npu.current_device() if local_rank is None else local_rank
@@ -127,14 +173,34 @@ def init_udma_group(
                     raise ValueError("UDMA bootstrap port must be in [1, 65535]")
                 init_method = f"tcp://{host}:{port}"
             requested = UdmaConfig(rank, world_size, init_method, heap_size, f"npu:{local_rank}")
+            global_rank, global_world_size = rank, world_size
+        if pipeline_chunks not in (-1, 0, 1, 2, 4):
+            raise ValueError("pipeline_chunks must be one of -1, 0, 1, 2 or 4")
+        width = _node_width(rank, world_size, requested.members, global_rank, global_world_size)
+        topology_valid = world_size <= 8 or width > 0
+        # Keep pipeline chunk selection in the runtime configuration.  The
+        # native operator derives the default from the detected topology and
+        # callers that need a supported override can pass pipeline_chunks to
+        # init_udma_group. There is no process-wide environment switch here.
+        chunk_count = pipeline_chunks
+        data_bytes = LARGE_EP_WORKSPACE_BYTES if world_size > 8 else WORKSPACE_BYTES
+        requested = replace(
+            requested, ranks_per_node=width, workspace_data_bytes=data_bytes, pipeline_chunks=chunk_count
+        )
+        workspace_bytes = requested.workspace_data_bytes + _CONTROL_BYTES
         valid = (
             all(isinstance(v, int) and not isinstance(v, bool) for v in (rank, world_size, heap_size, local_rank))
-            and 0 <= rank < world_size <= 8
+            and 0 <= rank < world_size <= 128
             and local_rank >= 0
-            and _WORKSPACE_BYTES < heap_size < 1 << 63
+            and topology_valid and width >= 0 and chunk_count >= -1 and workspace_bytes < heap_size < 1 << 63
             and (_config is None or (requested == _config and group is _group_ref))
         )
         if group is None and not valid:
+            if not topology_valid:
+                raise RuntimeError(
+                    "cannot infer per-node rank layout for an EP communication group larger than 8; "
+                    "check torchrun RANK, WORLD_SIZE, LOCAL_RANK, LOCAL_WORLD_SIZE, GROUP_RANK and group members"
+                )
             raise ValueError("invalid or incompatible UDMA rank/world/device/heap configuration")
         torch_npu.npu.set_device(local_rank)
         core = require_native("EP_GMM_FUSED")
@@ -169,15 +235,32 @@ def init_udma_group(
             dist.broadcast(uid, src=root, group=group)
             uid_bytes = uid.cpu().tolist()
             torch_npu.npu.synchronize()
+        # The Python runtime and native extension are rebuilt as one ABI unit.
+        use_jetty_queue_striping = width > 0
         session = core.create_udma_runtime(
-            rank, world_size, heap_size, _WORKSPACE_BYTES, requested.init_method, uid_bytes
+            rank,
+            world_size,
+            heap_size,
+            workspace_bytes,
+            requested.init_method,
+            uid_bytes,
+            use_jetty_queue_striping,
         )
-        # Retain the owner even if attachment fails. Cleanup is an explicit
-        # collective; never start it implicitly on one failed rank.
+        # Keep the owner while attaching. Cleanup remains explicit, matching the
+        # original runtime lifecycle when attach reports an error.
         _session = session
         _anchor, _config, _group_ref = anchor, requested, group
         _closing = True
-        native._attach_udma(anchor, rank, world_size, core.udma_workspace_address(session), session.capacity)
+        workspace_address = core.udma_workspace_address(session)
+        native._attach_udma(
+            anchor,
+            rank,
+            world_size,
+            workspace_address,
+            session.capacity,
+            width,
+            chunk_count,
+        )
         _closing = False
         return requested
 

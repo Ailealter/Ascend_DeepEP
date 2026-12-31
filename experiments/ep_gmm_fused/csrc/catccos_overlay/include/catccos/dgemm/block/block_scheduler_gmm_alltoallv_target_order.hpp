@@ -22,7 +22,7 @@ using Catlass::MatrixCoord;
 /// Communication rounds are cut only between complete M blocks. Each selected
 /// M block contributes every N tile, so the producer can store it into a
 /// row-major [rows, N] stage and the consumer can issue one contiguous UDMA Get.
-/// N tiles remain striped over all AICs; an M block is not pinned to one core.
+/// N tiles remain distributed over all AICs; an M block is not pinned to one core.
 template <class MoeConstraints_ = DefaultMoeConstraints>
 struct BlockMmadSchedulerGmmAllToAllVTargetOrder {
     using MoeConstraints = MoeConstraints_;
